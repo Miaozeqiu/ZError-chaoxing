@@ -14,6 +14,7 @@
     {
       "id": "login",
       "title": "登录",
+      "entryUrl": "https://i.chaoxing.com/",
       "path": "passport2.chaoxing.com/login?newversion=true",
       "summary": "账号密码登录。",
       "structure": "常见表单控件为 #phone / #pwd / #loginBtn；使用前核对当前快照，若表单位于框内则采用实际 frameId。",
@@ -32,17 +33,14 @@
       "id": "space",
       "title": "空间",
       "path": "i.chaoxing.com · #frame_content",
-      "summary": "登录后的个人空间。课表在同一块 iframe 里切页签。",
-      "structure": "外壳。#frame_content 里切页签。点「我学的课」后框内会到 visit/courses，但外壳 iframe.src 常仍是最初的 visit/interaction，不要用 src 属性判断页签；重新读取框内当前页签与列表。",
+      "summary": "登录后的个人空间。调用 catalog 获取学生课表。",
+      "structure": "由 catalog 自动定位学生课程并返回名称、教师和 id。按返回的 id 进入课程，不直接操作内嵌页。",
       "sketch": {
         "kind": "host-tabs",
         "shell": "i.chaoxing.com",
-        "tabs": [
-          "我教的课",
-          "我学的课"
-        ],
-        "pane": "/visit/interaction",
-        "caption": "页签在 #frame_content 里 · 外壳地址常不变"
+        "tabs": ["我学的课"],
+        "pane": "/visit/courses",
+        "caption": "学生课表由课程工具管理"
       },
       "frame": {
         "name": "#frame_content",
@@ -51,16 +49,6 @@
         "kind": "host"
       },
       "frames": [
-        {
-          "id": "taught",
-          "tab": "我教的课",
-          "name": "/visit/interaction",
-          "title": "我教的课",
-          "open": "stay",
-          "patterns": [
-            "visit/interaction"
-          ]
-        },
         {
           "id": "learned",
           "tab": "我学的课",

@@ -1,8 +1,8 @@
-import { call, documents, nodes, one, click, pause, checkpoint, stableId, result, urlParts } from './host.js'
+import { DocumentChanged, sameDocument, call, documents, nodes, one, click, pause, checkpoint, stableId, result, urlParts } from './host.js'
 import { chapter, viewer, discussion } from './rules.js'
+import { chapterRules } from './chapters.ts'
 import { readChapterState, directoryState, publicChapter, taskDocuments } from './chapterState.js'
 import { courseIdentity, courseCatalog } from './courses.js'
-import { loginFlow } from './login.js'
 
 export function* readViewer(document, args) {
   const indicators = yield* nodes(document, viewer.marker, 8)
@@ -63,31 +63,43 @@ function report(state, status, message, extra = {}) {
   return result(status, message, { complete: Boolean(state.complete), chapter: publicChapter(state), ...extra })
 }
 export function* openDirectory(expected) {
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const all = yield* documents(), directory = yield* directoryState(expected, all)
-    if (!directory.error) return directory
-    if (directory.error !== 'directory_unavailable') return directory
-    if (attempt === 0) {
-      const entries = []
-      for (const document of all) {
-        if (courseIdentity(document.url)?.key !== expected) continue
-        const node = yield* one(document, 'a[title="章节"][data-url*="/mycourse/studentcourse"]', true)
-        if (node) entries.push({ document, node })
+  let requested = false
+  for (let attempt = 0; attempt < 12; attempt++) {
+    try {
+      const all = yield* documents(), directory = yield* directoryState(expected, all)
+      if (!directory.error && directory.chapters.length) return directory
+      if (directory.error && directory.error !== 'directory_unavailable') return directory
+      if (!requested && directory.error) {
+        const entries = []
+        for (const document of all) {
+          if (courseIdentity(document.url)?.key !== expected) continue
+          const node = yield* one(document, 'a[title="章节"][data-url*="/mycourse/studentcourse"]', true)
+          if (node) entries.push({ document, node })
+        }
+        if (entries.length > 1) return { error: 'ambiguous_directory' }
+        if (entries.length === 1) {
+          yield* click(entries[0].document, entries[0].node)
+          requested = true
+        }
       }
-      if (entries.length !== 1) return directory
-      yield* click(entries[0].document, entries[0].node)
+    } catch (error) {
+      if (!(error instanceof DocumentChanged)) throw error
     }
-    yield* pause(200)
+    yield* pause(attempt < 3 ? 200 : 500)
   }
   return { error: 'directory_unavailable' }
 }
 function* advanceCourse(state, args) {
   const directory = yield* openDirectory(state.key?.split(':').slice(0, 2).join(':') || state.courseKey)
-  if (directory.error) return report(state, directory.error, '未确认完整学生章节目录，停止自动跳转。', { complete: false })
+  if (directory.error) return report(state, directory.error, '未确认完整学生章节目录，停止自动跳转。', { complete: false, noProgress: true })
   const rows = directory.chapters, scope = args.chapter_range
   const eligible = scope ? rows.filter(row => { const number = Number(row.number); return Number.isInteger(number) && number >= scope.start && number <= scope.end }) : rows
   if (scope && (!eligible.length || !eligible.some(row => Number(row.number) === scope.start) || !eligible.some(row => Number(row.number) === scope.end))) return report(state, 'range_unconfirmed', '尚未确认请求范围中的全部章节。', { complete: false })
-  const next = eligible.find(row => row.pending)
+  const currentIndex = eligible.findIndex(row => row.key === state.key)
+  const next = eligible.slice(currentIndex + 1).find(row => row.pending)
+    || eligible.slice(0, Math.max(0, currentIndex)).find(row => row.pending)
+  if (!next && directory.sidebar) return report(state, 'directory_unconfirmed',
+    '当前侧栏没有更多可确认的待办。请从课程总目录复核，不能据此判定全课完成。', { complete: false, noProgress: true })
   if (!next) return report(state, !directory.truncated && eligible.length && eligible.every(row => row.complete) ? 'course_complete' : 'directory_unconfirmed',
     '已按目录重新核对任务计数；未知条目或未读目录不视为完成。', { complete: !directory.truncated && eligible.length > 0 && eligible.every(row => row.complete) })
   if (!next.node?.visible || next.node.disabled) return report(state, 'chapter_unavailable', '待完成章节没有唯一可用的打开控件。', { complete: false })
@@ -95,25 +107,82 @@ function* advanceCourse(state, args) {
   yield* click(next.document, next.node)
   for (let wait = 0; wait < 8; wait++) {
     yield* pause(200)
-    const current = yield* readChapterState()
-    if (!current.error && current.key === next.key) return null
+    try {
+      const current = yield* readChapterState()
+      if (!current.error && current.key === next.key) return null
+    } catch (error) {
+      if (!(error instanceof DocumentChanged)) throw error
+    }
   }
   return report(state, 'chapter_unconfirmed', '打开请求已发出，目标章节尚未确认。', { complete: false })
 }
-function* jobDocument(state, job) {
-  yield* call('document.reveal', { document: job.document, selector: job.selector })
+function* jobDocument(job) {
+  // A visible quiz/discussion needs only an ownership check. Avoid scrolling
+  // an already loaded task, which would leave an unobserved page mutation.
+  const target = { document: job.document, selector: job.selector }
+  if (job.kind === 'quiz' || job.kind === 'discussion') {
+    const frame = yield* call('document.frames', target)
+    if (frame.documents?.length === 1) return frame.documents[0]
+    if (frame.documents?.length > 1) return null
+  }
+  yield* call('document.reveal', target)
   for (let attempt = 0; attempt < 4; attempt++) {
     const frame = yield* call('document.frames', { document: job.document, selector: job.selector })
-    if (frame.documents?.length === 1) return frame.documents[0]
+    if (frame.documents?.length === 1 && (yield* one(job.document, job.selector))) return frame.documents[0]
     yield* pause(200)
   }
   return null
 }
+function* playbackTarget(document) {
+  // Video.js renders visible controls around a hidden HTMLAudioElement.
+  // Its separate preload/silence elements must never be played.
+  if (/^\/ananas\/modules\/audio\/index(?:_new)?\.html$/i.test(urlParts(document.url).path)) {
+    const player = chapterRules.player
+    const box = yield* one(document, player.audioBox, true)
+    if (!box) return null
+    const control = yield* one(document, box.selector + ' ' + player.audioControl, true)
+    if (!control || control.disabled || control.attributes['aria-disabled'] === 'true') return null
+    const track = yield* one(document, box.selector + ' ' + player.audioTrack)
+    return track?.attributes.src ? { document, selector: track.selector } : null
+  }
+  const media = yield* one(document, chapter.media, true)
+  return media ? { document, selector: media.selector } : null
+}
+
+// Keep transient frame loads inside one tool call. Re-observe only, never
+// replay a click. A non-task card needs two consistent observations.
+function* settleTab(initial, target) {
+  let state = initial
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (state.tab === target && state.loaded && !state.contentOnly) return state
+    yield* pause(attempt < 2 ? 350 : 700)
+    let next
+    try { next = yield* readChapterState() }
+    catch (error) {
+      if (error instanceof DocumentChanged) continue
+      throw error
+    }
+    if (next.error) continue
+    if (next.key !== initial.key || (next.tab !== initial.tab && next.tab !== target)) return null
+    if (next.tab === target && (next.complete || next.loaded && (!next.contentOnly ||
+      state.contentOnly && state.tab === target && sameDocument(state.cards, next.cards)))) return next
+    state = next
+  }
+  return null
+}
+
+const stalled = (state, status, message) => report(state, status,
+  message + ' 已在工具内核对，请报告阻塞，不要重复调用或手动点击。', { complete: false, noProgress: true })
+
 export function* studyFlow(args, resume) {
   const restored = resume?.state
   let expected = args.current_only && typeof restored?.chapter === 'string' ? restored.chapter : '', previous = '', stagnant = 0
+  let verified, passedContent = false
+  if (restored?.phase === 'reading') previous = restored.position || ''
   for (let step = 0; step < 12; step++) {
-    const state = yield* readChapterState()
+    let state = verified || (yield* readChapterState())
+    const settled = Boolean(verified)
+    verified = undefined
     if (restored?.course && courseIdentity(state.all?.[0]?.url || state.root?.url || '')?.key !== restored.course) return report(state, 'workflow_mismatch', '当前页面不再属于原课程；没有重放导航或播放。', { complete: false, workflowPending: true })
     if (state.error) {
       if (args.read_only || args.current_only || expected) return report(state, state.error, '当前章节身份尚未确认，没有操作其他文档。', { complete: false })
@@ -135,31 +204,43 @@ export function* studyFlow(args, resume) {
         expected = ''; continue
       }
     }
+    if (!settled && !state.complete && (!state.loaded || state.contentOnly)) {
+      const ready = yield* settleTab(state, state.tab)
+      if (!ready) return stalled(state, 'chapter_loading', '未能确认当前页签的内容或任务归属。')
+      state = ready
+    }
     if (state.complete) {
       if (args.current_only) return report(state, 'chapter_complete', '已观察到当前章节任务计数为零或明确完成标记。')
       const advanced = yield* advanceCourse(state, args)
       if (advanced) return advanced
       expected = ''; previous = ''; stagnant = 0; continue
     }
-    if (!state.loaded) return report(state, 'chapter_loading', '当前页签的任务文档尚未正确加载；空列表不视为完成。', { workflowPending: true })
     const job = state.jobs.find(row => !row.done)
     if (!job) {
       const next = state.tabs[state.tab]
-      if (!next?.visible || next.disabled || /(?:^|\s)disabled(?:\s|$)/.test(next.attributes.class) || next.attributes['aria-disabled'] === 'true') return report(state, 'awaiting_credit', '任务点已核对，但章节计数尚未确认完成。', { workflowPending: true })
-      yield* click(state.document, next); yield* pause(250)
-      const after = yield* readChapterState()
-      if (after.key !== state.key || after.tab !== state.tab + 1 || !after.loaded) return report(state, 'tab_unconfirmed', '新页签身份或所属任务文档尚未确认。', { workflowPending: true })
+      if (!next?.visible || next.disabled || /(?:^|\s)disabled(?:\s|$)/.test(next.attributes.class) || next.attributes['aria-disabled'] === 'true') return stalled(state, 'awaiting_credit', '没有可继续的页签，章节计数尚未确认完成。')
+      passedContent ||= Boolean(state.contentOnly)
+      yield* click(state.document, next)
+      verified = yield* settleTab(state, state.tab + 1)
+      if (!verified) return stalled(state, 'tab_unconfirmed', '已请求切换，未确认目标页签和所属任务。')
       continue
     }
-    if (!job.selector || job.kind === 'unknown') return report(state, 'unsupported_task', '存在未识别的真实任务点，请核对当前页面。')
+    if (!job.selector || job.kind === 'unknown') return report(state, 'unsupported_task', '存在未识别的真实任务点，请核对当前页面。', { noProgress: true })
     if (args.video_only && job.kind !== 'video') return report(state, 'needs_' + job.kind, '当前待完成任务不是视频。')
-    const document = yield* jobDocument(state, job)
-    if (!document) return report(state, 'task_loading', '当前任务点的所属 iframe 尚未加载。', { workflowPending: true })
-    if (job.kind === 'quiz' || job.kind === 'discussion') return report(state, 'needs_' + job.kind, '已确认所属任务文档，请使用本站读题或讨论工具后继续。')
+    const document = yield* jobDocument(job)
+    if (!document) return stalled(state, 'task_loading', '当前任务点的所属文档尚未加载。')
+    if (job.kind === 'quiz' || job.kind === 'discussion') {
+      const kind = job.kind === 'quiz' ? '测验' : '讨论'
+      const prefix = passedContent ? '已浏览无任务点的图文页，未据此增加完成数。' : ''
+      return report(state, 'needs_' + job.kind, prefix + '当前是待处理的' + kind + '，未作答或提交。仅在用户授权范围内继续。')
+    }
     if (job.kind === 'video') {
-      const mediaNodes = (yield* nodes(document, chapter.media, 4)).filter(node => node.visible)
-      if (mediaNodes.length !== 1) return report(state, 'media_unconfirmed', '未确认当前任务内唯一可见播放器。')
-      const target = { document, selector: mediaNodes[0].selector }
+      let target
+      for (let attempt = 0; attempt < 3 && !target; attempt++) {
+        if (attempt) yield* pause(400)
+        target = yield* playbackTarget(document)
+      }
+      if (!target) return stalled(state, 'media_unconfirmed', '未确认当前任务内唯一的可用播放器。')
       let media = yield* call('media.read', target), pauses = 0
       if (!media.ended) {
         yield* checkpoint({ phase: 'media', course: state.key.split(':').slice(0,2).join(':'), chapter: state.key, job: job.id })
@@ -182,18 +263,25 @@ export function* studyFlow(args, resume) {
         const after = yield* readChapterState()
         if (after.key !== state.key || after.tab !== state.tab) return report(state, 'chapter_changed', '播放后页面身份发生变化，请重新核对。', { complete: false })
         const actual = after.jobs.find(row => row.id === job.id)
-        if (after.complete || actual?.done) break
-        if (credit === 5) return report(after, 'awaiting_credit', '视频已结束，平台任务点尚未确认完成。', { complete: false, workflowPending: true })
+        if (after.complete || actual?.done) { verified = after.loaded || after.complete ? after : undefined; break }
+        if (credit === 5) return stalled(after, 'awaiting_credit', '视频已结束，平台任务点尚未确认完成。')
       }
       continue
     }
     const bound = yield* readOwnedViewer(document, {}), read = bound?.receipt
     if (!read) return report(state, 'viewer_unconfirmed', '当前课件任务中没有识别到阅读器。')
-    if (read.status !== 'document_advanced') return report(state, read.status, read.message, { workflowPending: true })
-    const fingerprint = JSON.stringify([state.key, state.tab, job.id, (yield* nodes(bound.document, viewer.marker, 8)).map(node => [node.text, node.attributes.src])])
+    if (read.status !== 'document_advanced') return stalled(state, read.status, read.message)
+    const markers = yield* nodes(bound.document, viewer.marker + ', ' + viewer.viewport, 12)
+    const fingerprint = stableId([state.key, state.tab, job.id, markers.map(node => [node.text, node.attributes.src, node.scroll?.top])])
+    const advanced = Boolean(previous && previous !== fingerprint)
     stagnant = fingerprint === previous ? stagnant + 1 : 0; previous = fingerprint
-    if (stagnant >= 2) return report(state, 'reading_unconfirmed', '阅读位置没有推进，请核对课件。')
-    yield* checkpoint({ phase: 'reading', course: state.key.split(':').slice(0,2).join(':'), chapter: state.key, job: job.id }); yield* pause(250)
+    if (stagnant >= 2) return stalled(state, 'reading_unconfirmed', '阅读位置没有推进。')
+    yield* checkpoint({ phase: 'reading', course: state.key.split(':').slice(0,2).join(':'), chapter: state.key, job: job.id, position: fingerprint })
+    yield* pause(250)
+    // Only ask the host for a new batch after an actual change in the reader.
+    if (step >= 5 && advanced) return result('pending', '课件位置已推进，继续核对下一批。', {
+      complete: false, workflowPending: true, workflowContinue: true,
+    })
   }
   return result('pending', '已到单次推进上限，请重新观察后继续。', { complete: false, workflowPending: true })
 }
@@ -203,9 +291,8 @@ export function* startCourse(args, resume) {
     if (courseIdentity(all[0].url)?.key !== resume.state.course) return result('workflow_mismatch', '当前页面不属于原课程，请先核对原流程。', { complete: false, workflowPending: true })
     return yield* studyFlow(args, resume)
   }
-  const login = yield* loginFlow(args)
-  if (!login.loggedIn) return login
-  const opened = yield* courseCatalog({ title: args.course_name, teacher: args.teacher })
+  if (!args.open_id?.trim()) return result('stale_course', '请先从学生课表选择有效的课程 id。', { noProgress: true })
+  const opened = yield* courseCatalog({ open_id: args.open_id })
   if (opened.status !== 'opened') return opened
   const course = courseIdentity((yield* documents())[0].url)
   if (!course?.clazz) return result('course_unconfirmed', '学生课程身份尚未完整确认。')

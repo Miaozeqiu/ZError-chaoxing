@@ -60,6 +60,15 @@ export function host(html, url, frameId = 'main') {
       }
       else if (op === 'knowledge.search') result = { ok: true, rows: io.bankRows, truncated: false }
       else if (op === 'model.generate') result = { ok: true, text: typeof io.modelResponse === 'function' ? io.modelResponse(args) : io.modelResponse }
+      else if (op === 'document.edit') {
+        assert(args.edits.length > 0 && args.edits.length <= 12)
+        for (const edit of args.edits) {
+          assert.equal(edit.action, 'click')
+          const applied = await io.execute('document.click', {document: args.document, selector: edit.selector})
+          assert(applied.ok && applied.dispatched)
+        }
+        result = {ok:true, dispatched:true, applied:args.edits.length}
+      }
       else if (op === 'document.list') result = { ok: true, documents: [check()] }
       else if (op === 'browser.wait') { io.onWait(); result = { ok: true } }
       else if (op === 'workflow.checkpoint') { io.checkpoint = plain(args.state); result = { ok: true, checkpoint_id: 'saved' } }

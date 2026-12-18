@@ -43,6 +43,45 @@ test('already logged in returns immediately without requesting credentials', asy
     assert(!io.events.some(event => event.op.startsWith('credentials.')))
   } finally { io.close() }
 })
+test('personal space with a signed iframe URL confirms login on the first observation', async () => {
+  const io = host(loginHtml, loginUrl)
+  io.onClick = () => io.navigate(space + 'base?from=login',
+    '<iframe id="frame_content" src="https://mooc1-1.chaoxing.com/visit/interaction?s=fixture#home"></iframe>')
+  try {
+    assert.equal((await execute('login', {}, io)).loggedIn, true)
+    assert.equal(io.events.filter(e => e.op === 'browser.wait').length, 1)
+    assert.equal((await execute('login', {}, io)).loggedIn, true)
+    assert.equal(io.events.filter(e => e.op === 'credentials.request').length, 1)
+    assert.equal(io.events.filter(e => e.op === 'document.click').length, 1)
+    assert(!io.events.some(e => e.op === 'document.navigate'))
+  } finally { io.close() }
+})
+test('a delayed course frame is observed without restarting login', async () => {
+  const io = host('', 'https://i.mooc.chaoxing.com/base/')
+  io.onWait = () => { io.window.document.body.innerHTML = '<iframe id="frame_content" src="https://mooc1.chaoxing.com/visit/courses/?from=menu"></iframe>' }
+  try {
+    assert.equal((await execute('login', {}, io)).loggedIn, true)
+    assert(!io.events.some(e => e.op.startsWith('credentials.') || e.op === 'document.navigate'))
+  } finally { io.close() }
+})
+test('unconfirmed spaces never trigger login redirects or accept unrelated frames', async () => {
+  for (const attrs of ['src="https://fake.invalid/visit/interaction?s=1"', 'src="https://mooc1.chaoxing.com/visit/courses-extra"',
+    'hidden src="https://mooc1.chaoxing.com/visit/courses"', 'src="https://mooc1.chaoxing.com@other.test/visit/courses"']) {
+    const io = host('<iframe id="frame_content" ' + attrs + '></iframe>', space + 'base')
+    try {
+      assert.equal((await execute('login', {}, io)).status, 'pending')
+      assert(io.events.every(e => ['document.list', 'document.query', 'browser.wait'].includes(e.op)))
+    } finally { io.close() }
+  }
+})
+test('an ambiguous post-submit page has bounded polling and no replay', async () => {
+  const io = host(loginHtml, loginUrl)
+  try {
+    assert.equal((await execute('login', {}, io)).status, 'pending')
+    assert.equal(io.events.filter(e => e.op === 'browser.wait').length, 5)
+    assert.equal(io.events.filter(e => e.op === 'document.click').length, 1)
+  } finally { io.close() }
+})
 test('secure login fills through opaque grants and confirms the resulting page', async () => {
   const io = host(loginHtml, loginUrl)
   io.onClick = node => { if (node.matches(login.submit)) io.navigate(space, loggedHtml) }

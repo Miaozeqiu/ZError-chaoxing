@@ -26,18 +26,48 @@ export function* readAll(document, selector, cap = 1000, attributes) {
 function owned(row, nodes, selector) {
   return nodes.filter(node => node.selector.startsWith(row.selector + ' > ') && selector(node))
 }
-export function* remaining(document, row, rules) {
-  const badge = (yield* nodes(document, child(row, rules.badge), 2)).filter(node => node.visible)
-  const value = badge.length === 1 && digits(clean(badge[0].text)) ? Number(clean(badge[0].text)) : -1
-  if (value > 0) return { remaining: value, pending: true, complete: false }
-  const hidden = yield* one(document, child(row, rules.hiddenCount))
-  if (hidden) {
-    const zero = (yield* call('document.compare', { document, selector: hidden.selector, text: '0' })).matches === true
-    return { remaining: zero ? 0 : -1, pending: !zero, complete: zero }
+// Student study pages replace the directory iframe with a course tree.
+// Only use its unique, active, course-bound tree. Never infer completion
+// from a missing badge, or click a matching title in the page body.
+function* sidebarDirectory(document, identity) {
+  const rules = chapterRules.sidebar
+  const found = yield* readAll(document, rules.target, 160)
+  const active = found.nodes.filter(row => row.attributes.class.split(/\s+/).includes('posCatalog_active'))
+  if (active.length !== 1 || active[0].attributes.id !== 'cur' + identity.chapterId) return { error: 'directory_unavailable' }
+  const selector = [rules.name, rules.number, rules.badge, rules.completed, rules.hiddenCount].join(',')
+  const metadata = yield* readAll(document, rules.target + ' :is(' + selector + ')', 1200)
+  const seen = new Set(), chapters = []
+  for (const row of found.nodes) {
+    const id = row.attributes.id.slice(3)
+    if (!digits(id) || !row.selector) continue
+    if (seen.has(id)) return { error: 'ambiguous_directory' }
+    seen.add(id)
+    const children = owned(row, metadata.nodes, () => true)
+    const matches = rule => children.filter(node => node.attributes.class.split(/\s+/).includes(rule.slice(1)))
+    const names = matches(rules.name), numbers = matches(rules.number)
+    if (names.length !== 1 || numbers.length !== 1) continue
+    const title = clean(names[0].attributes.title || names[0].text), number = clean(numbers[0].text)
+    if (!title || !number) continue
+    const badges = matches(rules.badge).filter(node => node.visible)
+    let remaining = badges.length === 1 && digits(clean(badges[0].text)) ? Number(clean(badges[0].text)) : -1
+    const hidden = matches(rules.hiddenCount)
+    let pending = remaining > 0
+    if (!pending && hidden.length === 1) {
+      const zero = yield* call('document.compare', { document, selector: hidden[0].selector, text: '0' })
+      pending = zero.matches !== true
+      remaining = pending ? -1 : 0
+    } else if (!pending && matches(rules.completed).some(node => node.visible)) remaining = 0
+    const key = identity.courseId + ':' + identity.clazz + ':' + id
+    chapters.push({ key, id, title, number, pending, remaining, complete: remaining === 0, document,
+      node: row.visible && !row.disabled && row.attributes['aria-disabled'] !== 'true' ? row : undefined })
   }
-  const complete = (yield* nodes(document, child(row, rules.completed), 2)).some(node => node.visible)
-  return { remaining: complete || value === 0 ? 0 : -1, pending: false, complete: complete || value === 0 }
+  if (!chapters.some(row => row.key === identity.key)) return { error: 'directory_unavailable' }
+  return { courseKey: identity.courseId + ':' + identity.clazz, document, chapters, total: found.total, sidebar: true,
+    truncated: found.truncated || metadata.truncated || chapters.length !== found.total,
+    completed: chapters.filter(row => row.complete).length, pending: chapters.filter(row => row.pending).length,
+    unknown: chapters.filter(row => !row.complete && !row.pending).length }
 }
+
 export function* directoryState(expectedCourse, existing) {
   const all = existing || (yield* documents())
   let selected
@@ -47,10 +77,15 @@ export function* directoryState(expectedCourse, existing) {
     if (selected) return { error: 'ambiguous_directory' }
     selected = { document, course }
   }
-  if (!selected) return { error: 'directory_unavailable' }
+  if (!selected) {
+    const identity = chapterIdentity(all[0].url)
+    if (!identity || (expectedCourse && identity.courseId + ':' + identity.clazz !== expectedCourse)) return { error: 'directory_unavailable' }
+    return yield* sidebarDirectory(all[0], identity)
+  }
   const { document, course } = selected, rows = yield* readAll(document, '.chapter_item[id^="cur"]', 160)
   // Collect heading/badge metadata in pages rather than evaluating a page script or issuing one read per field.
   const metadata = yield* readAll(document, '.chapter_item[id^="cur"] :is(.catalog_name,.catalog_sbar,.catalog_points_yi,.knowledgeJobCount,.icon_yiwanc)', 1600)
+  const links = yield* readAll(document, chapterRules.directory.row, 160)
   const chapters = []
   for (const row of rows.nodes) {
     const id = row.attributes.id?.slice(3), children = owned(row, metadata.nodes, () => true)
@@ -66,10 +101,11 @@ export function* directoryState(expectedCourse, existing) {
       const zero = (yield* call('document.compare', { document, selector: hidden.selector, text: '0' })).matches === true
       count = zero ? 0 : -1; pending = !zero
     } else if (!pending && children.some(node => /(?:^|\s)icon_yiwanc(?:\s|$)/.test(node.attributes.class) && node.visible)) count = 0
-    const [target] = yield* nodes(document, row.selector + ' > .catalog_title[role="link"]', 1)
+    const direct = owned(row, links.nodes, node => !node.selector.slice(row.selector.length + 3).includes(' > '))
+    const target = !links.truncated && direct.length === 1 ? direct[0] : undefined
     chapters.push({ id, key: course.key + ':' + id, title, number: clean(number?.text), remaining: count, pending, complete: count === 0, node: target, document })
   }
-  return { courseKey: course.key, document, chapters, total: rows.total, truncated: rows.truncated || metadata.truncated || chapters.length !== rows.total,
+  return { courseKey: course.key, document, chapters, total: rows.total, truncated: rows.truncated || links.truncated || metadata.truncated || chapters.length !== rows.total,
     completed: chapters.filter(row => row.complete).length, pending: chapters.filter(row => row.pending).length, unknown: chapters.filter(row => !row.complete && !row.pending).length }
 }
 export function* readChapterState() {
@@ -79,11 +115,23 @@ export function* readChapterState() {
   const document = chapters[0], identity = chapterIdentity(document.url)
   const active = yield* nodes(document, chapterRules.sidebar.target + chapterRules.sidebar.active, 2)
   if (active.length !== 1 || active[0].attributes.id !== 'cur' + identity.chapterId) return { error: 'chapter_unconfirmed', all }
-  const row = active[0], progress = yield* remaining(document, row, chapterRules.sidebar)
-  const name = yield* nodes(document, child(row, chapterRules.sidebar.name), 1), number = yield* nodes(document, child(row, chapterRules.sidebar.number), 1)
+  const row = active[0], rules = chapterRules.sidebar
+  const metadata = yield* query(document, child(row, [rules.name, rules.number, rules.badge, rules.completed, rules.hiddenCount].join(',')), 12)
+  if (metadata.truncated) return { error: 'ambiguous_chapter', all }
+  const matching = selector => metadata.nodes.filter(node => (node.attributes.class || '').split(/\s+/).includes(selector.slice(1)))
+  const name = matching(rules.name), number = matching(rules.number)
+  const badges = matching(rules.badge).filter(node => node.visible)
+  const badge = badges.length === 1 && digits(clean(badges[0].text)) ? Number(clean(badges[0].text)) : -1
+  const hidden = matching(rules.hiddenCount)
+  let count = badge
+  if (badge <= 0 && hidden.length === 1) {
+    const zero = (yield* call('document.compare', { document, selector: hidden[0].selector, text: '0' })).matches === true
+    count = zero ? 0 : -1
+  } else if (badge < 0 && matching(rules.completed).some(node => node.visible)) count = 0
+  const progress = { remaining: count, complete: count === 0, pending: count > 0 || count < 0 && hidden.length === 1 }
   const tabPage = yield* query(document, chapterRules.tabs, 40, 0, ['cardid'])
   const tabs = tabPage.nodes, selected = tabs.filter(tab => /(?:^|\s)active(?:\s|$)/.test(tab.attributes.class))
-  if (selected.length > 1 || tabPage.truncated) return { error: 'ambiguous_tabs', all }
+  if (selected.length > 1 || (tabs.length > 1 && selected.length !== 1) || tabPage.truncated) return { error: 'ambiguous_tabs', all }
   const tab = selected.length ? tabs.indexOf(selected[0]) + 1 : 1
   const state = { ...identity, ...progress, root: all[0], document, row, all, title: clean(name[0]?.attributes.title || name[0]?.text), number: clean(number[0]?.text), tab, tabs,
     cards: null, jobs: [], loaded: false }
@@ -96,6 +144,20 @@ export function* readChapterState() {
   state.cards = cards
   const containers = yield* query(cards, chapterRules.jobContainer, 40)
   if (containers.truncated) return { ...state, error: 'too_many_jobs' }
+  if (!containers.total) {
+    // A rendered text/image card can have no tasks. Missing or interactive
+    // content never proves that it is safe to move on.
+    const body = yield* one(cards, chapterRules.body, true)
+    if (!body || /加载中|正在加载|请稍候|稍后重试|loading|验证|错误|失败/i.test(body.text)) return state
+    const controls = yield* nodes(cards, chapterRules.taskMarkers, 1)
+    if (controls.length) return state
+    const content = yield* nodes(cards, child(body, 'p, img[src]'), 8)
+    if (content.some(node => node.visible && (node.tag === 'img' || clean(node.text)))) {
+      state.contentOnly = true
+      state.loaded = true
+    }
+    return state
+  }
   for (const container of containers.nodes) {
     const icons = yield* nodes(cards, child(container, chapterRules.jobIcon), 2)
     if (icons.length !== 1) continue
@@ -111,15 +173,15 @@ export function* readChapterState() {
       title: clean(data.name || data.title || attributes.title).slice(0, 160), selector: iframe.selector,
       document: cards, focusRequired: attributes.switchwindow === 'true' })
   }
-  state.loaded = containers.total > 0 && state.jobs.length > 0
+  state.loaded = state.jobs.length === containers.total
   return state
 }
 export const publicChapter = state => ({ key: state.key, course_key: state.key?.split(':').slice(0, 2).join(':'), title: state.title || '', number: state.number || '',
-  tab: state.tab || 1, total_tabs: state.tabs?.length || 0, remaining: state.remaining ?? -1, complete: Boolean(state.complete), loaded: Boolean(state.loaded),
+  tab: state.tab || 1, total_tabs: state.tabs?.length || 0, remaining: state.remaining ?? -1, complete: Boolean(state.complete), loaded: Boolean(state.loaded), content_only: Boolean(state.contentOnly),
   jobs: (state.jobs || []).map(job => ({ id: job.id, title: job.title, kind: job.kind, status: job.done ? 'complete' : 'pending', url: '' })) })
 export function* inspectChapter() {
   const state = yield* readChapterState()
-  return result(state.error || 'chapter', state.error ? '当前章节身份或子文档尚未确认。' : '已读取当前章节与真实任务点。', { complete: Boolean(state.complete), chapter: publicChapter(state) })
+  return result(state.error || 'chapter', state.error ? '当前章节身份或子文档尚未确认。' : state.contentOnly ? '当前页签只有图文，没有任务点。不能将其记为完成一个任务，整节进度以平台计数为准。' : state.loaded ? '已读取当前章节与真实任务点。' : '已确认章节，尚未确认页签任务。需推进时直接调用 study，由工具负责等待。', { complete: Boolean(state.complete), chapter: publicChapter(state) })
 }
 
 /** Descendants are reached through exact owner elements, never URL substring matches. */

@@ -8,9 +8,11 @@ const fixture = html => framedHost('<iframe id="courses"></iframe>', url, [{ id:
 test('course names and teachers are read from the actual student iframe, and only the root navigates', async () => {
   const io = fixture(list(card(42, '数据库基础', '张老师') + card(43, '数据库基础', '李老师')))
   try {
-    assert.equal((await execute('catalog', { kind: 'courses', title: '数据库基础' }, io)).status, 'ambiguous')
+    const listed = await execute('catalog', { kind: 'courses', title: '数据库基础' }, io)
+    assert.equal(listed.status, 'listed')
+    assert.deepEqual(listed.items.map(row => row.teacher), ['张老师','李老师'])
     assert(!io.events.some(event => event.op === 'document.navigate'))
-    const opened = await execute('catalog', { kind: 'courses', title: '数据库基础', teacher: '张老师' }, io)
+    const opened = await execute('catalog', { kind: 'courses', open_id: listed.items[0].id }, io)
     assert.equal(opened.status, 'opened')
     assert.equal(io.events.filter(event => event.op === 'document.navigate').length, 1)
     assert.equal(io.events.find(event => event.op === 'document.navigate').args.document.frameId, 'root')
@@ -31,6 +33,131 @@ test('teacher courses are not used; a unique student tab is clicked before rerea
 })
 test('a collapsed folder or unread rows cannot prove a course name unique', async () => {
   const io = fixture(list(card(42, '目标课程', '张老师')) + '<button class="folder">文件夹</button>')
-  try { assert.equal((await execute('catalog', { kind: 'courses', title: '目标课程' }, io)).status, 'ambiguous'); assert(!io.events.some(event => event.op === 'document.navigate')) }
+  try {
+    const listed = await execute('catalog', { kind: 'courses', title: '目标课程' }, io)
+    assert.match(listed.message, /未读/)
+    assert(!io.events.some(event => event.op === 'document.navigate'))
+  }
   finally { io.close() }
+})
+
+const modern = (id, title) => `<div class="course clearfix learnCourse stu_7">
+  <div class="course-cover"><a href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=${id}&clazzid=7&cpi=10">学习</a>
+    <ul hidden><li onclick="move()">移动</li></ul></div>
+  <div class="course-info"><h3><a href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=${id}&clazzid=7&cpi=10">
+    <span class="course-name" title="${title}">短标题</span></a> 已结课</h3><p class="line2 color3">张老师</p></div></div>`
+const studentView = cards => '<div class="tab-item current" coursetype="1">我学的课</div><div id="courselistArea"><div class="course-list"><div id="stuNormalCourseListDiv">' + cards + '</div></div></div>'
+
+test('switch once, wait for student cards, and use the exact returned id only', async () => {
+  const io = fixture('<div class="tab-item current" coursetype="0">我教的课</div><button class="tab-item" coursetype="1">我学的课</button><div class="course-list"><div class="teachCourse course-item">英语教师课</div></div>')
+  let waits = 0
+  io.onWait = () => {
+    if (++waits === 2) io.child('courses').window.document.body.innerHTML = studentView('')
+    if (waits === 3) io.child('courses').window.document.body.innerHTML = studentView(modern(11, '大学英语') + modern(12, '英语听力'))
+  }
+  try {
+    const listed = await execute('catalog', {kind:'courses', title:'英语'}, io)
+    assert.deepEqual(listed.items.map(row => [row.title, row.teacher, row.url]), [['大学英语','张老师',''],['英语听力','张老师','']])
+    assert.equal(io.events.filter(e => e.op === 'document.click').length, 1)
+    assert(!io.events.some(e => e.op === 'document.navigate'))
+    const navigate = io.navigate
+    io.navigate = url => navigate(url.replace('visit/stucoursemiddle','mycourse/stu'))
+    const opened = await execute('catalog', {kind:'courses', open_id: listed.items[1].id}, io)
+    assert.equal(opened.status, 'opened')
+    assert.equal(new URL(io.window.location.href).searchParams.get('courseid'), '12')
+  } finally { io.close() }
+})
+
+const teachingView = '<div class="tab-item current" coursetype="0">我教的课</div><button class="tab-item" coursetype="1">我学的课</button><ul id="courselistArea">' + card(99, '不应返回的课', '教师') + '</ul>'
+
+test('the personal space can load its menu late and replace the frame during selection', async () => {
+  const io = framedHost('', url, [{id:'courses', selector:'#frame_content', url:'https://mooc1.chaoxing.com/visit/interaction', html:teachingView}])
+  let waits = 0, replaced = false
+  io.onWait = () => {
+    if (++waits === 2) io.window.document.body.innerHTML = '<button id="zne_kc_icon">课程</button>'
+  }
+  io.onClick = () => { io.window.document.body.innerHTML = '<iframe id="frame_content"></iframe>' }
+  const frame = io.child('courses'), queryFrame = frame.execute
+  frame.execute = (op, args) => {
+    if (!replaced && op === 'document.query') {
+      replaced = true
+      frame.reload()
+      return {ok:false, reason:'document_changed', error:'document changed'}
+    }
+    return queryFrame(op, args)
+  }
+  frame.onClick = () => { frame.window.document.body.innerHTML = studentView(modern(11, '英语')) }
+  try {
+    const listed = await execute('catalog', {kind:'courses'}, io)
+    assert(replaced)
+    assert.deepEqual(listed.items.map(row => row.title), ['英语'])
+    assert.deepEqual(io.events.filter(e => e.op === 'document.click').map(e => e.args.document.frameId), ['root','courses'])
+  } finally { io.close() }
+})
+
+test('a premature tab click is recovered in the same catalog call using the new iframe', async () => {
+  const io = fixture(teachingView)
+  const frame = io.child('courses')
+  let clicks = 0
+  frame.onClick = node => {
+    assert.equal(node.getAttribute('coursetype'), '1')
+    if (++clicks === 1) frame.reload()
+    else frame.window.document.body.innerHTML = studentView(modern(11, '英语'))
+  }
+  try {
+    const listed = await execute('catalog', {kind:'courses'}, io)
+    assert.equal(clicks, 2)
+    assert.deepEqual(listed.items.map(row => row.title), ['英语'])
+    assert(!io.events.some(e => e.op === 'document.navigate'))
+  } finally { io.close() }
+})
+
+test('a stuck frame reopens the course menu internally, then waits for student cards', async () => {
+  const io = fixture(teachingView)
+  const frame = io.child('courses')
+  io.window.document.body.insertAdjacentHTML('afterbegin', '<button id="zne_kc_icon">课程</button>')
+  let reopens = 0, loading = 0
+  io.onClick = node => {
+    assert.equal(node.id, 'zne_kc_icon')
+    reopens++
+    frame.reload()
+    frame.onClick = () => { frame.window.document.body.innerHTML = studentView(''); loading = 1 }
+  }
+  io.onWait = () => {
+    if (loading && ++loading === 4) frame.window.document.body.innerHTML = studentView(modern(11, '英语'))
+  }
+  try {
+    const listed = await execute('catalog', {kind:'courses'}, io)
+    assert.equal(reopens, 1)
+    assert.deepEqual(listed.items.map(row => row.title), ['英语'])
+  } finally { io.close() }
+})
+
+test('when no switch takes effect the adapter stops without reading teacher cards', async () => {
+  const io = fixture(teachingView)
+  try {
+    const result = await execute('catalog', {kind:'courses'}, io)
+    assert.equal(result.status, 'student_unconfirmed')
+    assert.equal(result.items, undefined)
+    assert.equal(io.events.filter(e => e.op === 'document.click').length, 2)
+    assert(!io.events.some(e => e.args.selector?.includes('courselistArea')))
+  } finally { io.close() }
+})
+
+test('stale row or guessed name cannot navigate, and empty lists report no progress', async () => {
+  const io = fixture(studentView(modern(11, '大学英语')))
+  try {
+    const listed = await execute('catalog', {kind:'courses'}, io)
+    io.child('courses').window.document.body.innerHTML = studentView(modern(12, '大学英语'))
+    for (const open_id of [listed.items[0].id, '大学英语', '']) {
+      const stale = await execute('start_course', {open_id}, io)
+      assert.equal(stale.status, 'stale_course')
+      assert.equal(stale.noProgress, true)
+    }
+    io.child('courses').window.document.body.innerHTML = studentView('')
+    const empty = await execute('catalog', {kind:'courses'}, io)
+    assert.equal(empty.status, 'courses_unavailable')
+    assert.equal(empty.noProgress, true)
+    assert(!io.events.some(e => e.op === 'document.navigate'))
+  } finally { io.close() }
 })

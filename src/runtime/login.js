@@ -21,7 +21,7 @@ function* observe(capture = false) {
       matches.push(Boolean(image)); continue
     }
     const found = yield* nodes(document, rule.selector)
-    matches.push(rule.kind === 'frame_path' ? found.length === 1 ? found[0].attributes.src : ''
+    matches.push(rule.kind === 'frame_path' ? found.length === 1 && found[0].visible ? found[0].attributes.src : ''
       : rule.kind === 'hidden_flag' ? found.some(node => node.valueIsTrue)
       : rule.kind === 'text' ? found.some(node => node.visible && new RegExp(rule.pattern).test(node.text.trim()))
       : found.some(node => node.visible && (rule.kind !== 'editable' || !node.disabled)))
@@ -42,17 +42,18 @@ function* fill(state, replaceRejected) {
     yield* call('credentials.fill', { document: state.document, selector: login[field], credential_id: grant.credential_id, field })
   }
 }
+const pending = () => result('pending', '登录状态待核对。用 browser_get_page 查看当前标签的账号和退出入口等证据，不要重复填写或提交。', { loggedIn: false })
 function* verifiedSubmit(state) {
   const before = yield* observe(Boolean(state.image))
   if (!sameDocument(before.document, state.document) || !['form', 'rejected'].includes(before.kind)) return result('stale', '登录表单已变化，请重新读取。', { loggedIn: false })
   yield* click(before.document, yield* one(before.document, login.submit, true))
-  for (let i = 0; i < 16; i++) {
-    yield* pause(375)
+  for (const delay of [250, 500, 1000, 1750, 2500]) {
+    yield* pause(delay)
     const current = yield* observe()
     if (current.kind === 'space') return result('logged_in', '已核对站点的登录标记。', { loggedIn: true })
     if (current.kind === 'reset') return result('password_reset', '网站要求修改密码，请在网页完成。', { loggedIn: false })
     if (current.kind === 'challenge') return result('verification_required', '网站要求人工验证，请在网页处理。', { loggedIn: false })
-    if (i >= 2 && (current.rejection === 'credentials' || current.rejected)) {
+    if (delay >= 1000 && (current.rejection === 'credentials' || current.rejected)) {
       // Open the secure replacement form now; never ask the model to read or repeat a password.
       yield* fill(current, true)
       const replaced = yield* observe(true)
@@ -62,13 +63,23 @@ function* verifiedSubmit(state) {
     if (current.rejection === 'captcha') return result('captcha_rejected', '网站提示验证码错误或失效，请刷新验证码后重新识别。', { loggedIn: false })
     if (current.kind === 'rejected' && current.rejection !== 'credentials') return result('login_rejected', '网站返回登录错误，请核对网页提示。', { loggedIn: false })
   }
-  return result('pending', '已提交，但尚未观察到登录成功标记。', { loggedIn: false })
+  return pending()
 }
 export function* loginFlow(args) {
   if (Boolean(args.captcha_id) !== Boolean(args.captcha_code)) return result('invalid_captcha', 'captcha_id 与 captcha_code 必须一起提供。', { loggedIn: false })
   if (args.captcha_code && !/^[a-z\d]{5}$/i.test(args.captcha_code)) return result('invalid_captcha', '验证码应为五位字母或数字。', { loggedIn: false })
   let state = yield* observe(Boolean(args.captcha_code))
   if (state.kind === 'space') return result('logged_in', '当前已经登录。', { loggedIn: true })
+  // A personal space can render before its menu or course iframe. Never send it back to the password form.
+  if (state.kind === 'space_loading') {
+    for (const delay of [250, 750]) {
+      yield* pause(delay)
+      state = yield* observe()
+      if (state.kind === 'space') return result('logged_in', '已核对登录状态。', { loggedIn: true })
+      if (state.kind !== 'space_loading') break
+    }
+    if (state.kind === 'space_loading') return pending()
+  }
   if (args.captcha_code) {
     if (!state.challenge || challengeId(state) !== args.captcha_id) return result('stale', '验证码或文档已更新，请重新获取验证码。', { loggedIn: false })
     const fields = []

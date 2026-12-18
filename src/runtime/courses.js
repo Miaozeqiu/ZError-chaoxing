@@ -1,7 +1,9 @@
-import { call, child, documents, nodes, query, one, click, pause, clean, stableId, result, urlParts } from './host.js'
+import { DocumentChanged, call, child, documents, nodes, query, one, click, pause, clean, stableId, result, urlParts } from './host.js'
 export const courseRules = {
   active: '.tab-item.current, .tab-item.active, .tab-item.selected', type: '#courseType', student: '.tab-item[coursetype="1"]',
-  rows: '#courselistArea li, .courselistArea li, .course-list .course-item, #courselistArea .course-card',
+  // The li elements inside a modern card are its action menu, not courses.
+  rows: '.course-list .learnCourse, :is(#courselistArea, .courselistArea) > li, #courselistArea > ul > li, .course-list .course-item, #courselistArea .course-card',
+  details: '.course-cover > a[href], .course-info h3 a[href], .course-info .course-name, .course-info p.line2.color3',
   heading: '[class*="course-name"], [class*="courseName"], .course-title, .courseTitle, h3, h4',
   teacher: '.teacher, .teacher-name, .teacherName, [class*="courseTeacher"], .course-info > p.line2:last-child',
   links: 'a[href], [data-href], [data-url], [onclick]', more: '.folder, .course-folder, [folderid], [data-folder-id], .pagination .next:not(.disabled), .load-more',
@@ -19,7 +21,6 @@ export function courseIdentity(value) {
   if (clazz && !/^\d+$/.test(clazz)) return null
   return { courseId: params.courseid, clazz, key: params.courseid + ':' + clazz }
 }
-const titleKey = text => clean(text).normalize('NFKC').replace(/\s/g, '').toLowerCase()
 function addressFrom(node, document) {
   for (const name of ['href','data-href','data-url','onclick']) {
     const value = node.attributes[name] || ''
@@ -32,83 +33,126 @@ function addressFrom(node, document) {
   return null
 }
 function* isStudent(document) {
-  const active = yield* one(document, courseRules.active)
-  if (active) {
-    const [projected] = (yield* query(document, active.selector, 1, 0, ['coursetype'])).nodes
-    if (projected?.attributes.coursetype) return projected.attributes.coursetype === '1'
-    if (['我学的课','已学的课'].includes(clean(active.text))) return true
+  const active = (yield* query(document, courseRules.active, 8, 0, ['coursetype'])).nodes.filter(node => node.visible)
+  if (active.length) {
+    if (active.length !== 1) return false
+    const tab = active[0], type = tab.attributes.coursetype
+    if (clean(tab.text) === '我教的课') return false
+    return type ? type === '1' : ['我学的课','已学的课'].includes(clean(tab.text))
   }
   const type = yield* one(document, courseRules.type)
   return type ? (yield* call('document.compare', { document, selector: type.selector, text: '1' })).matches === true : false
 }
-export function* courseCatalog(args) {
-  let entered = false, switched = false
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const all = yield* documents(), root = all[0]
-    if (/^https:\/\/passport2\.chaoxing\.com\//.test(root.url)) return result('login_required', '请先用本站登录工具确认登录。')
-    const pages = all.filter(document => /\/(?:visit\/(?:interaction|courses)|courselist)(?:[/?#]|$)/i.test(document.url))
-    if (pages.length > 1) return result('ambiguous', '存在多个课表文档，请核对学生课表。')
-    const candidates = pages.length ? pages : [root]
-    for (const document of candidates) {
-      const first = yield* query(document, courseRules.rows, 40, 0, ['data-href','data-url','onclick'])
-      if (!first.total && !pages.length) continue
-      if (!(yield* isStudent(document))) {
-        if (args.read_only || switched) return result('student_unconfirmed', '未确认「我学的课」，没有读取教师课程。')
-        const tab = yield* one(document, courseRules.student, true)
-        if (tab) { yield* click(document, tab); switched = true; yield* pause(200); break }
-        return result('student_unconfirmed', '没有确认唯一学生课表入口。')
+const problem = (status, message, extra = {}) => result(status, message, { noProgress: true, ...extra })
+const studentUnavailable = () => problem('student_unconfirmed', '无法确认学生课表，未返回任何课程。请报告课表暂不可用，不要自行切换页面。')
+
+// A dispatched tab click can precede the iframe's event handlers. Re-query
+// the current document before retrying, and never infer the role from a click.
+function* studentPage(args) {
+  let navigated = false, entered = false, switches = 0, checkAfter = 0
+  for (let attempt = 0; attempt < 16; attempt++) {
+    if (attempt) yield* pause(250)
+    try {
+      const all = yield* documents(), root = all[0]
+      if (/^https:\/\/passport2\.chaoxing\.com\//.test(root.url)) return { error: result('login_required', '请先用本站登录工具确认登录。') }
+      const pages = all.filter(document => /\/(?:visit\/(?:interaction|courses)|courselist)(?:[/?#]|$)/i.test(document.url))
+      if (pages.length > 1) continue
+      const document = pages[0] || root
+      // In the personal space, the course tabs live inside the course frame.
+      const shellOnly = !pages.length && /^https:\/\/i(?:\.mooc)?\.chaoxing\.com\//.test(root.url)
+      if (!shellOnly && (yield* isStudent(document))) return { root, document }
+      if (args.read_only) return { error: problem('student_unconfirmed', '当前视图未显示学生课表。如允许打开课表，请调用 catalog({"kind":"courses"})，工具会自动定位，无需自行点击。') }
+      if (attempt < checkAfter) continue
+
+      const tab = shellOnly ? undefined : yield* one(document, courseRules.student, true)
+      if (tab && !tab.disabled && switches < 2) {
+        yield* click(document, tab)
+        switches++
+        checkAfter = attempt + 3
+        continue
       }
-      const found = [], seen = new Set(); let offset = 0, processed = 0, truncated = false
-      while (offset >= 0 && processed < 80) {
-        const page = offset ? yield* query(document, courseRules.rows, 40, offset, ['data-href','data-url','onclick']) : first
-        processed += page.nodes.length
-        for (const row of page.nodes) {
-          if (!row.visible) continue
-          const heading = yield* nodes(document, child(row, courseRules.heading), 2)
-          const teacher = yield* nodes(document, child(row, courseRules.teacher), 2)
-          const links = (yield* query(document, child(row, courseRules.links), 8, 0, ['data-href','data-url','onclick'])).nodes
-          const targets = [addressFrom(row, document), ...links.map(link => addressFrom(link, document))].filter(Boolean)
-          const identities = [...new Map(targets.map(target => [target.key, target])).values()]
-          if (identities.length !== 1) continue
-          const target = identities[0], title = clean(heading[0]?.attributes.title || heading[0]?.text || row.attributes.title || '')
-          if (!title || title.length > 180 || heading[0]?.textTruncated || seen.has(target.key)) continue
-          seen.add(target.key)
-          found.push({ id: stableId([document, row.selector, title, teacher[0]?.text, target]), title,
-            teacher: clean(teacher[0]?.text).slice(0, 100), kind: 'courses', status: '', url: target.url, target })
-        }
-        truncated = page.truncated
-        offset = page.truncated ? offset + page.nodes.length : -1
-      }
-      truncated ||= offset >= 0
-      truncated ||= (yield* nodes(document, courseRules.more, 1)).some(node => node.visible && !node.disabled)
-      const publicItems = found.map(({ target, ...item }) => item)
-      if (!args.title && !args.open_id) {
-        const start = args.offset || 0
-        return result('listed', '已读取学生课程；未将折叠文件夹或未读分页当成完整课表。', { items: publicItems.slice(start, start + 40), total: found.length,
-          next_offset: start + 40 < found.length ? start + 40 : -1 })
-      }
-      const eligible = args.teacher ? found.filter(row => titleKey(row.teacher).includes(titleKey(args.teacher))) : found
-      const exact = args.title ? eligible.filter(row => titleKey(row.title) === titleKey(args.title)) : []
-      const matches = args.open_id ? found.filter(row => row.id === args.open_id) : exact.length ? exact : eligible.filter(row => titleKey(row.title).includes(titleKey(args.title)))
-      if (matches.length !== 1 || truncated && !args.open_id) return result('ambiguous', '尚未确认唯一课程；可用教师信息或刚读取的 id 区分。', { items: publicItems.slice(0, 40), total: found.length })
-      if (args.read_only) return result('course', '只读核对课程，没有打开。', { items: publicItems.filter(row => row.id === matches[0].id) })
-      const selected = matches[0]
-      yield* call('document.navigate', { document: root, url: selected.url })
-      for (let wait = 0; wait < 12; wait++) {
-        const current = (yield* documents())[0], identity = courseIdentity(current.url)
-        if (identity?.courseId === selected.target.courseId && (!selected.target.clazz || identity.clazz === selected.target.clazz)) return result('opened', '已核对进入目标学生课程。', { items: publicItems.filter(row => row.id === selected.id) })
-        if (/passport2\.chaoxing\.com/.test(current.url)) return result('login_required', '打开课程后需要重新登录；未声称已进入。')
-        yield* pause(200)
-      }
-      return result('landing_unconfirmed', '已发出打开请求，但落地课程尚未确认；请读取实际页面。')
-    }
-    if (!entered && !switched && !args.read_only && !args.open_id) {
+      // Recover a stuck course frame through the space menu once, then locate
+      // the student tab afresh. Never reload the source of an already chosen id.
+      if (args.open_id || entered || (pages.length && switches < 2 && attempt < 4)) continue
       const entry = yield* one(root, '#zne_kc_icon', true)
-      if (entry) yield* click(root, entry)
-      else if (!/^https:\/\/i(?:\.mooc)?\.chaoxing\.com\//.test(root.url)) yield* call('document.navigate', { document: root, url: 'https://i.chaoxing.com/' })
-      entered = true
+      if (entry && !entry.disabled) {
+        yield* click(root, entry)
+        entered = true
+        switches = 0
+      } else if (!navigated && !pages.length && !/^https:\/\/i(?:\.mooc)?\.chaoxing\.com\//.test(root.url)) {
+        yield* call('document.navigate', { document: root, url: 'https://i.chaoxing.com/' })
+        navigated = true
+      }
+    } catch (error) {
+      if (!(error instanceof DocumentChanged)) throw error
     }
-    yield* pause(200)
   }
-  return result('not_found', '学生课表尚未就绪；没有猜测课程链接。')
+  return { error: studentUnavailable() }
+}
+
+export function* courseCatalog(args) {
+  const view = yield* studentPage(args)
+  if (view.error) return view.error
+  const { root, document } = view
+  for (let attempt = 0; ; attempt++) {
+    const found = [], seen = new Set(); let offset = 0, processed = 0, truncated = false, unread = false
+    while (offset >= 0 && processed < 80) {
+      const page = yield* query(document, courseRules.rows, 40, offset, ['data-href','data-url','onclick'])
+      processed += page.nodes.length
+      for (const row of page.nodes) {
+        if (!row.visible || /\bteachCourse\b/.test(row.attributes.class)) continue
+        let heading, teacher, links
+        if (/\blearnCourse\b/.test(row.attributes.class)) {
+          const details = yield* query(document, child(row, courseRules.details), 12)
+          if (details.truncated) { unread = true; continue }
+          heading = details.nodes.filter(n => /\bcourse-name\b/.test(n.attributes.class))
+          teacher = details.nodes.filter(n => n.tag === 'p')
+          links = details.nodes.filter(n => n.tag === 'a')
+        } else {
+          heading = yield* nodes(document, child(row, courseRules.heading), 2)
+          teacher = yield* nodes(document, child(row, courseRules.teacher), 2)
+          links = (yield* query(document, child(row, courseRules.links), 8, 0, ['data-href','data-url','onclick'])).nodes
+        }
+        const targets = [addressFrom(row, document), ...links.map(link => addressFrom(link, document))].filter(Boolean)
+        const identities = [...new Map(targets.map(target => [target.key, target])).values()]
+        if (identities.length !== 1) { unread = true; continue }
+        const target = identities[0], title = clean(heading[0]?.attributes.title || heading[0]?.text || row.attributes.title || '')
+        if (!title || title.length > 180 || heading[0]?.textTruncated) { unread = true; continue }
+        if (seen.has(target.key)) continue
+        seen.add(target.key)
+        found.push({ id: stableId([document, row.selector, title, teacher[0]?.text, target]), title,
+          teacher: clean(teacher[0]?.text).slice(0, 100), kind: 'courses', status: '', url: '', target })
+      }
+      truncated = page.truncated
+      offset = page.truncated ? offset + page.nodes.length : -1
+    }
+    // Recheck after async page updates, before returning names or navigating.
+    if (!(yield* isStudent(document))) return studentUnavailable()
+    if (!found.length && attempt < 4) { yield* pause(250); continue }
+    truncated ||= offset >= 0 || unread
+    if (!args.open_id) truncated ||= (yield* nodes(document, courseRules.more)).some(node => node.visible && !node.disabled)
+    if (!found.length) return problem('courses_unavailable', '暂未识别到可用的学生课程，不能据此认定没有课程。请报告课表读取受阻，不要重复搜索。', { items: [], total: 0 })
+    const publicItems = found.map(({ target, ...item }) => item)
+    // A name is only a search hint for the agent. A navigation requires the
+    // exact fingerprint of a row in this document, re-read on every call.
+    if (!args.open_id) {
+      const start = args.offset || 0
+      const message = (truncated ? '只列出当前可识别的学生课程，存在未读内容。' : '已读取学生课程。') +
+        '按课名和教师选择，有歧义先询问。打开用 catalog({"kind":"courses","open_id":"所选id"})，要查看目录同时加 include_chapters=true。执行章节任务直接用 start_course(open_id=所选id)。'
+      return result('listed', message, { items: publicItems.slice(start, start + 40), total: found.length,
+        next_offset: start + 40 < found.length ? start + 40 : -1 })
+    }
+    const matches = found.filter(row => row.id === args.open_id)
+    if (matches.length !== 1) return problem('stale_course', '所选课程标识已失效，没有打开。请从本次学生课表重新选择。', { items: publicItems.slice(0, 40), total: found.length })
+    const selected = matches[0]
+    if (args.read_only) return result('course', '只读核对课程，没有打开。', { items: publicItems.filter(row => row.id === selected.id) })
+    yield* call('document.navigate', { document: root, url: selected.target.url })
+    for (let wait = 0; wait < 12; wait++) {
+      const current = (yield* documents())[0], identity = courseIdentity(current.url)
+      if (identity?.courseId === selected.target.courseId && (!selected.target.clazz || identity.clazz === selected.target.clazz) && !/\/visit\/stucoursemiddle/i.test(current.url)) return result('opened', '已核对进入目标学生课程。查看目录用 catalog({"kind":"chapters"})，无需传课程 id，工具仅展开目录。', { items: publicItems.filter(row => row.id === selected.id) })
+      if (/passport2\.chaoxing\.com/.test(current.url)) return result('login_required', '打开课程后需要重新登录；未声称已进入。')
+      yield* pause(200)
+    }
+    return problem('landing_unconfirmed', '已发出打开请求，但落地课程尚未确认；请读取实际页面。')
+  }
 }

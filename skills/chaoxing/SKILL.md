@@ -8,13 +8,19 @@ license: MIT
 
 本站流程由本仓库的 `runtime.json` 提供，软件只执行通用浏览器命令、凭据隔离和权限校验。不要调用旧版平台工具或猜测宿主中有本网站专用能力。
 
-- 登录调用 `browser_site_chaoxing__login`。账号密码只在聊天中的安全表单填写，等待用户点击「继续」。模型不会读取密码。仅 `loggedIn=true` 表示已核对成功。
+- 课程任务先进入 `https://i.chaoxing.com/`，直接调用 `browser_site_chaoxing__catalog({"kind":"courses"})`。工具内部负责切换、等待和核对学生课表。列课不要加 read_only，不要手动点课程菜单、页签或搜索。若返回 student_unconfirmed 就说明读取受阻，禁止用通用点击工具重放。只在返回 `login_required` 时调用登录工具后重新列课。
+- 从列表按用户描述、课程全名和教师选择，名称有歧义时请用户确认。打开课程用 `catalog({"kind":"courses","open_id":"所选id"})`。如需查看章节目录，同一次调用加 `include_chapters=true` 即可，返回目录和总项数，不进入小节。执行章节任务直接用 `browser_site_chaoxing__start_course` 传同一个 `open_id`，无需先打开课程。不要猜 ID 或拼网址。标识失效时重新核对返回列表；课表不可用时说明阻塞，勿反复调用。
+- 登录入口为 `https://i.chaoxing.com/`，未登录时会跳到登录页。进入站内后直接调用 `browser_site_chaoxing__login`，无需另行安装或读取附录。账号密码只在聊天中的安全表单填写，等待用户点击「继续」。模型不会读取密码。`loggedIn=true` 即可确认。`pending` 时用 `browser_get_page` 只读核对当前标签的账号和课程菜单或退出入口，证据充分即可结束登录任务，不再填写或提交。
 - 返回 `captcha` 时识别附带的验证码原图，携带同一个 `captcha_id` 和 `captcha_code` 再调用。密码错误与验证码失效分开处理，不能重复提交错误密码。验证码变化或文档更换后重新获取。
-- 列表使用 `browser_site_chaoxing__catalog`，`kind` 为 `courses`、`homework` 或 `chapters`。按 `offset` 继续当前页，网页分页用 `next_page`。`open_id` 来自刚读取的条目，按名称打开须唯一匹配。
-- 用户要求作答时使用 `browser_site_chaoxing__auto_answer`，每批最多四题，按回执的 `assignment_id` 与 `next_offset` 续批；用户限定题号时传 `question_range={start,end}`，不得扩大范围。只读使用 `browser_site_chaoxing__read_questions`（最多八题）；手工核实后的答案可用 `browser_site_chaoxing__answer_questions` 填写并回读。实填状态自动显示在软件题目面板；`verified` 仅表示实填一致，不表示答案正确或已交卷。
-- 用户要求学习指定课程时优先调用 `browser_site_chaoxing__start_course`，传 `course_name`，同名课可传 `teacher`。它串联安全登录、学生课表匹配、章节目录和播放；恢复已有检查点时先核对原课程，不重新登录或重放导航。
+- 课程内查作业只用 `browser_site_chaoxing__list_homework({})`，自动打开“作业”并读取“全部”。按 progress 报告进度，deadline 为空表示列表未显示，不搜外层快照。next_offset 非负时按 offset 读完本页，has_next_page 为真再传 next_page=true 翻页。all_read 为真即可汇总。不要因同名把作业和章节测验视为同一项。
+- 已在课程内只看目录用 `catalog({"kind":"chapters"})`，无需传课程 ID 或手动点页签。read_only=true 仅检查已展开的页面。按 offset 继续，仅进入具体小节时传该小节的 open_id。
+- 用户要求答题或试填时直接用 `auto_answer({})`，听力组合题会在工具内转写、整批推理、分组填写并回读。所有条目 verified 且 next_offset=-1 即可报告实填结果，不另行读题、重复核对或暂存。已有答案、题目或音频不明确的条目如实报告，勿重试覆盖。
+- 只读听力材料或人工复核听力组合题时用 `read_questions({"transcribe":true})`，按 next_offset 读完。S1、S2 只标记同一段录音内的声音，S? 表示不确定。按题号、原话、称呼和选项核实，不能从声音编号猜性别。偏男声、偏女声是多段声音的估计，需与对话内容交叉核对。返回 listening_id 时，传 question_id、listening_id 和每组一个的 choices（例如 ["1B","2A"]）给 answer_questions。缺失材料、无法区分角色或已有作答冲突时保留待核对。
+- 仅当用户明确允许提交当前听力测验、所有材料与实填选项均复核无误且没有提交记录时，按题序传全部 question_id、listening_id 和 choices 给 `submit_listening`，先用 phase=request。若出现同一份试卷的单纯确认框，再用 phase=confirm，遵守应用审批。按章节计数与测验标记确认，结果不明时不重交。
+- 作答使用 `browser_site_chaoxing__auto_answer`，每批最多四题，按回执的 `assignment_id` 与 `next_offset` 续批；用户限定题号时传 `question_range={start,end}`，不得扩大范围。只读使用 `browser_site_chaoxing__read_questions`（最多八题）；手工核实后的答案可用 `browser_site_chaoxing__answer_questions` 填写并回读。实填状态自动显示在软件题目面板；`verified` 仅表示实填一致，不表示答案正确或已交卷。
+- 恢复已有检查点时先核对原课程，不重新登录或重放导航。
 - `browser_site_chaoxing__chapter_state` 只读当前章节、选中页签和所属任务点。课程、章节和任务 iframe 必须来自当前实际文档；预加载页面不能代替当前任务。
-- 当前章节使用 `browser_site_chaoxing__study`。`read_only=true` 只复核，`current_only=true` 限定当前小节，`video_only=true` 限定媒体。视频在一次工具调用中等待事件，之后重新检查平台标记。遇到测验或讨论交回 Agent 处理，再继续原用户范围。
+- 已在课程或章节内，用户要求继续时直接调用 `browser_site_chaoxing__study`，不必重新列课、读状态、加载附录或建清单。工具自动等待页面并切换页签。返回 `noProgress=true` 时报告具体阻塞，不重复调用或手动点击。`read_only=true` 只复核，`current_only=true` 限定当前小节，`video_only=true` 限定媒体。视频在一次工具调用中等待事件，之后重新检查平台标记。遇到测验或讨论交回 Agent 处理，再继续原用户范围。
 - `sync_page` 是软件自动触发的被动同步，不必让用户或 Agent 手动调用；章节状态和小批题目直接进入软件，不占模型历史。混淆字体由读题工具按仓库内的参考字形自动解码；`decode_font` 供单独复核。字形未加载、匹配不唯一或置信度不足时不自动作答。
 - 返回 `workflowPending=true` 时保留了检查点。恢复先重新读页面，不重放旧 DOM 定位。发布结果不明时不自动再次发送。
 
@@ -22,6 +28,6 @@ license: MIT
 
 ## 范围与完成依据
 
-只处理用户指定的课程、作业、章节及授权操作。域名、frame/loader 与题目指纹每次重新校验。已存在的不同答案或草稿保留。媒体结束、滚到末页、工具正常返回均不等于平台登记完成。页面规则未命中或平台能力不支持时说明阻塞，不猜测、不伪造完成回执。
+只处理用户指定的课程、作业、章节及授权操作。域名、frame/loader 与题目指纹每次重新校验。已存在的不同答案或草稿保留。媒体结束、滚到末页、工具正常返回均不等于平台登记完成。页面规则未命中时可通过通用浏览器工具核对实际页面，证据不足时说明阻塞。
 
 本地补充经验可以保存用户允许的章节/作业 HTTPS 快捷网址，使用前核对站点、课程和实际落地页。共享仓库不保存用户账号、密码、Cookie、会话地址、真实课程资料或聊天记录。

@@ -6,8 +6,10 @@ export const urlParts = value => {
 }
 export const sameDocument = (a, b) => a && b && a.frameId === b.frameId && a.loaderId === b.loaderId && a.url === b.url
 export const result = (status, message = '', extra = {}) => ({ status, message, ...extra })
+export class DocumentChanged extends Error {}
 export function* call(op, args = {}) {
   const receipt = yield { op, args }
+  if (op === 'document.query' && receipt?.reason === 'document_changed') throw new DocumentChanged(receipt.error)
   if (!receipt || receipt.ok === false || receipt.error || receipt.denied) throw new Error(String(receipt?.error || receipt?.reason || op + ' failed'))
   return receipt
 }

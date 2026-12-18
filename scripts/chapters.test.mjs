@@ -27,6 +27,30 @@ test('chapter study binds the owner iframe, mutes before playing and rechecks re
     assert.equal(io.child('preload').state.paused, true)
   } finally { io.close() }
 })
+test('audio binds the hidden Video.js track to its visible player and ignores preload audio', async () => {
+  for (const variant of ['normal', 'duplicate', 'hidden', 'disabled']) {
+    const io = fixture({jobs:jobs.replace('/modules/video/index.html','/modules/audio/index_new.html')})
+    const player = io.child('player')
+    const audio = '<audio class="vjs-tech" hidden src="/track.mp3"></audio>'
+    player.navigate('https://mooc1.chaoxing.com/ananas/modules/audio/index_new.html',
+      '<audio id="preload"></audio><div class="video-js" id="audio" ' + (variant === 'hidden' ? 'hidden' : '') + '>' + audio +
+      (variant === 'duplicate' ? audio : '') + '<button class="vjs-play-control" ' + (variant === 'disabled' ? 'disabled' : '') + '>播放</button></div>')
+    player.onMediaEnd = () => credit(io)
+    try {
+      const result = await execute('study', {current_only:true}, io)
+      const actions = io.events.filter(row => row.op === 'media.play')
+      if (variant === 'normal') {
+        assert.equal(result.status, 'chapter_complete')
+        assert.equal(actions.length, 1)
+        assert.equal(player.window.document.querySelector(actions[0].args.selector).className, 'vjs-tech')
+      } else {
+        assert.equal(result.noProgress, true)
+        assert.equal(actions.length, 0)
+      }
+    } finally { io.close() }
+  }
+})
+
 test('media ended alone does not prove platform credit or advance a tab', async () => {
   const io = fixture()
   try { const result = await execute('study', { current_only: true }, io); assert.equal(result.status, 'awaiting_credit'); assert.equal(result.complete, false); assert(!io.events.some(row => row.op === 'document.click')) }
@@ -44,6 +68,113 @@ test('missing counters and empty task lists are never treated as completion', as
   try { const result = await execute('study', {}, io); assert.equal(result.complete, false); assert.equal(result.status, 'chapter_loading') }
   finally { io.close() }
 })
+const article = '<div id="pageDiv" class="ans-cc"><p>图文讲义</p><p><img src="/figure.png"></p></div>'
+test('a settled article is not a completed job and advances once to a delayed quiz', async () => {
+  const io = framedHost(markup(), chapterURL(101), [
+    {id:'cards', selector:'#iframe', url:cardsURL(), html:article},
+    {id:'quiz', parent:'cards', selector:'#quiz', url:'https://mooc1.chaoxing.com/work/', html:'<div>测验</div>'},
+  ])
+  let clicked = false, waits = 0
+  io.onClick = node => {
+    assert.equal(node.id, 'dct1')
+    clicked = true
+    io.window.document.querySelector('#dct0').classList.remove('active')
+    node.classList.add('active')
+  }
+  io.onWait = () => {
+    if (clicked && ++waits === 2) io.child('cards').navigate(cardsURL(101, 1), '')
+    if (waits === 3) io.child('cards').window.document.body.innerHTML = '<div class="ans-attach-ct"><span class="ans-job-icon"></span><iframe id="quiz" src="/ananas/modules/work/index.html"></iframe></div>'
+  }
+  try {
+    const observed = await execute('chapter_state', {}, io)
+    assert.equal(observed.chapter.content_only, true)
+    assert.equal(observed.chapter.complete, false)
+    assert.equal(observed.chapter.jobs.length, 0)
+    assert(!clicked)
+    const result = await execute('study', {current_only:true}, io)
+    assert.equal(result.status, 'needs_quiz')
+    assert.match(result.message, /无任务点/)
+    assert.equal(result.chapter.tab, 2)
+    assert.equal(result.chapter.content_only, false)
+    assert.equal(result.complete, false)
+    assert.equal(io.events.filter(row => row.op === 'document.click').length, 1)
+    assert(!io.events.some(row => /^(media\.|document\.(navigate|fill|reveal))/.test(row.op)))
+  } finally { io.close() }
+})
+test('transient article is rechecked before skipping and a late task is handled in place', async () => {
+  const io = fixture({jobs:article})
+  let loading = true
+  io.onWait = () => {
+    if (loading) { io.child('cards').window.document.body.innerHTML = jobs; loading = false }
+  }
+  io.child('player').onMediaEnd = () => credit(io)
+  try {
+    const result = await execute('study', {current_only:true}, io)
+    assert.equal(result.status, 'chapter_complete')
+    assert.equal(io.events.filter(row => row.op === 'media.play').length, 1)
+    assert(!io.events.some(row => row.op === 'document.click'))
+  } finally { io.close() }
+})
+test('empty, loading and interactive cards stop with no progress rather than skipping or continuing', async () => {
+  for (const content of ['', '<p>加载中</p>', '<p>课件</p><iframe></iframe>', '<p>内容</p><span class="ans-job-icon"></span>', '<p>题目</p><input>']) {
+    const io = fixture({jobs:'<div class="ans-cc">' + content + '</div>'})
+    try {
+      const result = await execute('study', {current_only:true}, io)
+      assert.equal(result.status, 'chapter_loading')
+      assert.equal(result.noProgress, true)
+      assert(!result.workflowContinue)
+      assert(!result.complete)
+      assert.equal(io.events.filter(e => e.op === 'browser.wait').length, 5)
+      assert(!io.events.some(e => e.op === 'document.click'))
+    } finally { io.close() }
+  }
+})
+test('a dispatched tab click that did not change the active card is never repeated', async () => {
+  const io = fixture({jobs:article})
+  try {
+    const result = await execute('study', {current_only:true}, io)
+    assert.equal(result.status, 'tab_unconfirmed')
+    assert.equal(result.noProgress, true)
+    assert.equal(io.events.filter(e => e.op === 'document.click').length, 1)
+  } finally { io.close() }
+})
+
+test('the course tree on studentstudy lists chapters and advances past completed rows by id', async () => {
+  const io = fixture({ count:0 })
+  const add = (id, number, complete) => '<button class="posCatalog_select" id="cur' + id + '"><span class="posCatalog_name">同名课文</span><span class="posCatalog_sbar">' + number + '</span>' +
+    (complete ? '<i class="icon_Completed"></i>' : '<span class="orangeNew">1</span>') + '</button>'
+  const tree = io.window.document.querySelector('#coursetree')
+  tree.insertAdjacentHTML('afterbegin', add(100, '0.1', false))
+  tree.insertAdjacentHTML('beforeend', add(102, '1.2', true) + add(103, '1.3', false))
+  io.onClick = node => {
+    assert.equal(node.id, 'cur103')
+    io.navigate(chapterURL(103), markup(0).replaceAll('cur101','cur103'))
+    io.child('cards').navigate(cardsURL(103))
+  }
+  try {
+    const directory = await execute('catalog', {kind:'chapters', read_only:true}, io)
+    assert.equal(directory.status, 'listed')
+    assert.equal(directory.total, 4)
+    assert.deepEqual(directory.items.map(row => row.status), ['pending','complete','complete','pending'])
+    assert(!io.events.some(event => event.op === 'document.click'))
+    const result = await execute('study', {}, io)
+    assert.equal(result.status, 'directory_unconfirmed')
+    assert.equal(result.complete, false)
+    assert.equal(io.events.filter(event => event.op === 'document.click').length, 1)
+    assert.equal(io.checkpoint.chapter, '42:7:103')
+  } finally { io.close() }
+})
+
+test('ambiguous or unrelated course trees never cause a navigation', async () => {
+  const io = fixture({ count:0 })
+  const row = io.window.document.querySelector('#cur101')
+  row.insertAdjacentHTML('afterend', row.outerHTML)
+  try {
+    assert.equal((await execute('catalog', {kind:'chapters', read_only:true}, io)).status, 'directory_unavailable')
+    assert(!io.events.some(event => event.op === 'document.click'))
+  } finally { io.close() }
+})
+
 test('completion continues to the next verified directory chapter in the same invocation', async () => {
   const directoryURL = 'https://mooc1.chaoxing.com/mycourse/studentcourse?courseid=42&clazzid=7'
   const row = (id, count) => `<div class="chapter_item" id="cur${id}"><div class="catalog_title" role="link"><span class="catalog_name">第${id}节</span><input class="knowledgeJobCount" type="hidden" value="${count}"></div></div>`
@@ -74,7 +205,7 @@ test('resume refuses a different course and current-only requests cannot escape 
 test('start_course resumes the verified current course without replaying login or course navigation', async () => {
   const io = fixture(); io.child('player').onMediaEnd = () => credit(io)
   try {
-    const result = await execute('start_course',{course_name:'合成课程',current_only:true},io,{state:{phase:'media',course:'42:7',chapter:'42:7:101',job:'video1'}})
+    const result = await execute('start_course',{open_id:'saved',current_only:true},io,{state:{phase:'media',course:'42:7',chapter:'42:7:101',job:'video1'}})
     assert.equal(result.status,'chapter_complete')
     assert(!io.events.some(row => /^(credentials\.|document\.navigate)/.test(row.op)))
   } finally { io.close() }
@@ -108,6 +239,101 @@ test('chapter question reading only accepts the current quiz owner, never a prel
   } finally { io.close() }
 })
 
+test('listening groups keep all five sets of A-D, bind the CDN track and protect drafts', async () => {
+  const options = [...'ABCD'].map(k => '<li><span class="num_option">'+k+'</span><span class="after">Answer '+k+'</span></li>').join('')
+  const paper = '<div class="questionLi"><h3 class="mark_name">1 【听力题】Listen.</h3><iframe id="audio" src="/ananas/common-modules/audioplay/audioplay.html"></iframe>' +
+    ('<ul class="Zy_ulTop choice">'+options+'</ul>').repeat(5) + '</div><a class="btnSave workBtnIndex">暂时保存</a><a class="btnSubmit workBtnIndex">提交</a>'
+  const io = framedHost(markup(),chapterURL(101),[
+    {id:'cards',selector:'#iframe',url:cardsURL(),html:'<div class="ans-attach-ct"><span class="ans-job-icon"></span><iframe id="quiz" src="/ananas/modules/work/index.html"></iframe></div>'},
+    {id:'quiz',parent:'cards',selector:'#quiz',url:'https://mooc1.chaoxing.com/mooc-ans/work/doHomeWork?courseid=42&clazzid=7&knowledgeid=101',html:paper},
+    {id:'audio',parent:'quiz',selector:'#audio',url:'https://mooc1.chaoxing.com/ananas/common-modules/audioplay/audioplay.html',html:'<audio><source src="https://s2.cldisk.com/audio/test.mp3"></audio>'},
+  ])
+  const base = io.execute, clicked = []
+  io.execute = (op,args) => op === 'media.transcribe' ? {ok:true,transcripts:['Sample fixture']} : base(op,args)
+  io.child('quiz').onClick = node => { clicked.push(node.tagName); if (node.tagName === 'LI') node.classList.add('check_answer_dx') }
+  try {
+    const read = async () => (await execute('read_questions',{transcribe:true},io)).questions[0]
+    const playerDoc = io.child('audio').window.document
+    const delayed = playerDoc.querySelector('audio')
+    delayed.remove()
+    io.onWait = () => playerDoc.body.append(delayed)
+    const question = await read()
+    assert.equal(io.events.filter(e => e.op === 'browser.wait').length,1)
+    assert.equal(question.listening_groups,5)
+    assert.equal(question.options[19].key,'5D')
+    assert.equal(question.supported,false)
+    assert(question.listening_id)
+    const answer = {question_id:question.id,listening_id:question.listening_id,choices:['1D','2C','3D','4B','5A']}
+    const fill = (changes={},save_draft=false) => execute('answer_questions',{answers:[{...answer,...changes}],save_draft},io)
+    assert.equal((await fill({choices:['1A','1B','3C','4D','5B']})).items[0].status,'invalid_answer')
+    const track = io.child('audio').window.document.querySelector('source')
+    track.src = 'https://s2.cldisk.com/audio/changed.mp3'
+    assert.equal((await fill()).items[0].status,'stale')
+    track.src = 'https://s2.cldisk.com/audio/test.mp3'
+    assert.equal((await fill({listening_id:''})).items[0].status,'unsupported')
+    assert.deepEqual(clicked,[])
+    assert.equal((await fill()).items[0].status,'verified')
+    assert.equal((await fill({choices:['1B','2C','3D','4B','5A']},true)).items[0].status,'existing_answer_conflict')
+    assert.deepEqual(clicked,Array(5).fill('LI'))
+    assert.equal((await fill({},true)).status,'draft_requested')
+    assert.deepEqual(clicked,[...Array(5).fill('LI'),'A'])
+    const request = {confirm:true,reviewed:[answer]}
+    assert.equal((await execute('submit_listening',{...request,confirm:false},io)).status,'not_pending')
+    assert.equal((await execute('submit_listening',{...request,reviewed:[{...answer,choices:['1A']}]},io)).status,'review_required')
+    assert.equal((await execute('submit_listening',{...request,reviewed:[{...answer,listening_id:'old'}]},io)).status,'review_required')
+    assert.equal(clicked.length,6)
+    assert.equal((await execute('submit_listening',request,io)).status,'submission_requested')
+    assert.equal(clicked.length,7)
+    const confirm = {...request,phase:'confirm'}
+    assert.equal((await execute('submit_listening',confirm,io)).status,'review_required')
+    io.window.document.body.insertAdjacentHTML('beforeend','<div class="popDiv Marking">提示 确认提交？<div class="popBottom"><a id="popok">提交</a> 取消</div></div>')
+    assert.equal((await execute('submit_listening',request,io)).status,'review_required')
+    assert.equal((await execute('submit_listening',confirm,io)).status,'confirmation_requested')
+    track.src = 'https://s2.cldisk.com.invalid/audio/test.mp3'
+    assert.equal((await read()).listening_status,'source_unavailable')
+    io.child('quiz').window.document.querySelector('li').remove()
+    assert.equal((await read()).listening_groups,undefined)
+  } finally { io.close() }
+})
+
+test('listening transcription is opt-in, scoped to the question player and never authorizes auto-answer', async () => {
+  const paper = '<div class="questionLi"><h3 class="mark_name">1 【听力题】Listen.</h3><iframe id="audio" src="/ananas/common-modules/audioplay/audioplay.html"></iframe><button class="answerBg">A 甲</button><button class="answerBg">B 乙</button></div>'
+  const io = framedHost(markup(),chapterURL(101),[
+    {id:'cards',selector:'#iframe',url:cardsURL(),html:'<div class="ans-attach-ct"><span class="ans-job-icon"></span><iframe id="quiz" src="/ananas/modules/work/index.html"></iframe></div>'},
+    {id:'quiz',parent:'cards',selector:'#quiz',url:'https://mooc1.chaoxing.com/mooc-ans/work/doHomeWork?courseid=42&clazzid=7&knowledgeid=101',html:paper},
+    {id:'audio',parent:'quiz',selector:'#audio',url:'https://mooc1.chaoxing.com/ananas/common-modules/audioplay/audioplay.html',html:'<audio src="https://media.chaoxing.com/test.mp3"></audio>'},
+  ])
+  const base = io.execute
+  let calls = 0
+  io.execute = (op,args) => {
+    if (op !== 'media.transcribe') return base(op,args)
+    assert.equal(args.document.frameId,'audio')
+    assert.deepEqual(args.sources,['https://media.chaoxing.com/test.mp3'])
+    calls++
+    return {ok:true,transcripts:['Sample fixture']}
+  }
+  try {
+    await execute('read_questions',{},io)
+    assert.equal(calls,0)
+    const question = (await execute('read_questions',{transcribe:true},io)).questions[0]
+    assert.equal(question.transcript,'Sample fixture')
+    assert.equal(question.supported,false)
+    const track = io.child('audio').window.document.querySelector('audio')
+    track.removeAttribute('src')
+    track.innerHTML = '<source src="https://media.chaoxing.com/test.mp3" type="audio/mpeg">'
+    const nested = (await execute('read_questions',{transcribe:true},io)).questions[0]
+    assert.equal(nested.transcript,'Sample fixture')
+    assert.equal(nested.supported,false)
+    track.insertAdjacentHTML('beforeend', '<source src="https://media.chaoxing.com/other.mp3">')
+    assert.equal((await execute('read_questions',{transcribe:true},io)).questions[0].listening_status,'ambiguous_audio')
+    track.src = 'https://other.invalid/unknown.mp3'
+    const changed = await execute('read_questions',{transcribe:true},io)
+    assert.equal(changed.questions[0].listening_status,'source_unavailable')
+    assert.equal(calls,2)
+    assert(!io.events.some(e => /^(document.click|media.play|document.fill)$/.test(e.op)))
+  } finally { io.close() }
+})
+
 test('PDF workflow follows the owned nested reader and recognizes actual page advancement', async () => {
   const io=framedHost(markup(),chapterURL(101),[
     {id:'cards',selector:'#iframe',url:cardsURL(),html:'<div class="ans-attach-ct"><span class="ans-job-icon"></span><iframe id="doc" mid="doc1" src="/ananas/modules/pdf/index.html"></iframe></div>'},
@@ -126,6 +352,28 @@ test('PDF workflow follows the owned nested reader and recognizes actual page ad
   } finally { io.close() }
 })
 
+test('long readers request another host batch only after confirmed movement and recheck credit on resume', async () => {
+  const io = framedHost(markup(), chapterURL(101), [
+    {id:'cards', selector:'#iframe', url:cardsURL(), html:'<div class="ans-attach-ct"><span class="ans-job-icon"></span><iframe id="doc" mid="doc1" src="/ananas/modules/pdf/index.html"></iframe></div>'},
+    {id:'doc', parent:'cards', selector:'#doc', url:'https://mooc1.chaoxing.com/ananas/modules/pdf/index.html', html:'<span id="pageNumber">1</span><button id="next">下一页</button>'},
+  ])
+  let page = 1
+  io.child('doc').onClick = () => {
+    io.child('doc').window.document.querySelector('#pageNumber').textContent = String(++page)
+    if (page === 9) credit(io)
+  }
+  try {
+    const first = await execute('study', {current_only:true}, io)
+    assert(first.workflowPending && first.workflowContinue)
+    assert.equal(page, 7)
+    assert.equal(io.checkpoint.chapter, '42:7:101')
+    assert(io.checkpoint.position)
+    const second = await execute('study', {current_only:true}, io, {state:io.checkpoint})
+    assert.equal(second.status, 'chapter_complete')
+    assert.equal(page, 9)
+  } finally { io.close() }
+})
+
 test('a paused player is resumed at most once and a quiz blocks recovery immediately', async () => {
   for(const blocked of [false,true]){
     const io=fixture(), player=io.child('player'), executeHost=player.execute.bind(player)
@@ -139,7 +387,42 @@ test('a paused player is resumed at most once and a quiz blocks recovery immedia
   }
 })
 
-test('large catalogs checkpoint the selected course before yielding at the command budget', async () => {
+test('the selected course can return its directory without entering even an exact title match', async () => {
+  const io = framedHost('<iframe id="courses"></iframe>', 'https://i.chaoxing.com/', [
+    { id:'courses', selector:'#courses', url:'https://mooc1.chaoxing.com/visit/courses',
+      html:'<div class="tab-item current" coursetype="1">我学的课</div><ul id="courselistArea"><li><h3>英语</h3><a href="https://mooc1.chaoxing.com/mycourse/stu?courseid=42&clazzid=7">进入</a></li></ul>' },
+    { id:'directory', selector:'#directory', url:'https://mooc1.chaoxing.com/mycourse/studentcourse?courseid=42&clazzid=7',
+      html:'<div class="chapter_item" id="cur101"><div class="catalog_title" role="link"><span class="catalog_name">英语</span></div></div>' },
+  ])
+  const navigate = io.navigate
+  io.navigate = url => navigate(url, '<iframe id="directory"></iframe>')
+  try {
+    const listed = await execute('catalog', {kind:'courses'}, io)
+    const args = {kind:'courses', open_id:listed.items[0].id, title:'英语', include_chapters:true}
+    assert.equal((await execute('catalog', {...args, read_only:true}, io)).status, 'course')
+    assert.equal((await execute('catalog', {...args, open_id:'expired'}, io)).status, 'stale_course')
+    const frame = io.child('directory'), queryFrame = frame.execute
+    let replaced = false
+    frame.execute = (op, target) => {
+      if (!replaced && op === 'document.query') {
+        replaced = true
+        frame.reload()
+        return {ok:false, reason:'document_changed', error:'document changed'}
+      }
+      return queryFrame(op, target)
+    }
+    const directory = await execute('catalog', args, io)
+    assert(replaced)
+    assert.equal(directory.status, 'listed')
+    assert.equal(directory.title, '英语')
+    assert.equal(directory.total, 1)
+    assert.equal(directory.items[0].id, '42:7:101')
+    assert.equal(io.events.filter(e => e.op === 'document.navigate').length, 1)
+    assert(!io.events.some(e => e.op === 'document.click' || e.op.startsWith('media.')))
+  } finally { io.close() }
+})
+
+test('large catalogs checkpoint selection and batch chapter targets within the command budget', async () => {
   const courses=Array.from({length:80},(_,index)=>`<li><h3>合成课程${index}</h3><span class="teacher">合成教师</span><a href="https://mooc1.chaoxing.com/mycourse/stu?courseid=${index+42}&clazzid=7">进入</a></li>`).join('')
   const directory=Array.from({length:160},(_,index)=>`<div class="chapter_item" id="cur${index+101}"><div class="catalog_title" role="link"><span class="catalog_name">合成章节${index}</span><input class="knowledgeJobCount" type="hidden" value="1"></div></div>`).join('')
   const io=framedHost('<a id="zne_kc_icon">课程</a><iframe id="courses"></iframe>','https://i.chaoxing.com/',[
@@ -149,10 +432,12 @@ test('large catalogs checkpoint the selected course before yielding at the comma
   const navigate=io.navigate
   io.navigate=(url)=>navigate(url,'<iframe id="directory"></iframe>')
   try {
-    const result=await execute('start_course',{course_name:'合成课程0'},io)
-    assert.equal(result.status,'pending')
-    assert.equal(result.workflowPending,true)
-    assert.deepEqual(io.checkpoint,{phase:'course_opened',course:'42:7'})
+    const listed=await execute('catalog',{kind:'courses'},io)
+    io.events.length=0
+    const result=await execute('start_course',{open_id:listed.items[0].id},io)
+    assert.equal(result.status,'chapter_unconfirmed')
+    assert.deepEqual(io.checkpoint,{phase:'opening_chapter',course:'42:7',chapter:'42:7:101'})
+    assert.equal(io.events.filter(e => e.op === 'document.query' && e.args.selector.includes('catalog_title')).length, 4)
     assert.equal(io.events.filter(row=>row.op==='document.navigate').length,1)
     assert(io.events.length<512)
   } finally { io.close() }

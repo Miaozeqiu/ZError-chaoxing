@@ -9,7 +9,7 @@ export const login = {
 }
 export const catalog = {
   courses: { rows: '#courselistArea li, .courselistArea li, .course-list .course-item', heading: ':is(h3,h4,.course-name,.courseName)', entry: '#zne_kc_icon' },
-  homework: { rows: '.bottomList li[data]', heading: ':is(.overHidden2,.titTxt,.workName,.work-title)', entry: 'a[title="作业"]', next: '.pageDiv .xl-nextPage:not(.xl-disabled)' },
+  homework: { rows: '.bottomList li[data]', entry: 'a[title="作业"]' },
   chapters: { rows: chapterRules.directory.row + ', ' + chapterRules.sidebar.target, heading: ':is(.catalog_name,.posCatalog_name)', entry: 'a[title="章节"]' },
 }
 export const questions = {

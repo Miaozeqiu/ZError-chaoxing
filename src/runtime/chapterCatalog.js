@@ -4,9 +4,11 @@ import { directoryState, readChapterState } from './chapterState.js'
 import { openDirectory } from './study.js'
 export function* chapterCatalog(args) {
   const all = yield* documents(), course = courseIdentity(all[0].url)
-  if (!course?.clazz) return result('course_unconfirmed', '请先进入目标学生课程。')
+  if (!course?.clazz) return result('course_unconfirmed', '从学生课表选课后，用 catalog({"kind":"courses","open_id":"所选id","include_chapters":true}) 打开并查看目录。', { noProgress: true })
   const directory = args.read_only ? yield* directoryState(course.key, all) : yield* openDirectory(course.key)
-  if (directory.error) return result(directory.error, '尚未确认学生章节目录。')
+  if (directory.error || !directory.chapters.length) return result(directory.error || 'directory_unavailable', args.read_only && directory.error === 'directory_unavailable'
+    ? '目录尚未展开。查看目录用 catalog({"kind":"chapters"})，工具只展开目录，不进入小节。'
+    : '尚未确认学生章节目录。', { noProgress: true })
   const items = directory.chapters.map(row => ({ id: row.key, title: [row.number,row.title].filter(Boolean).join(' '), kind: 'chapters', status: row.complete ? 'complete' : row.pending ? 'pending' : 'unknown', url: '' }))
   if (args.open_id || args.title) {
     const key = value => clean(value).normalize('NFKC').replace(/\s/g,'')
@@ -14,6 +16,7 @@ export function* chapterCatalog(args) {
     if (matches.length !== 1 || directory.truncated && !args.open_id) return result('ambiguous', '未确认唯一章节，请使用刚读取的 id。', { items: items.slice(0,40), total: directory.total })
     if (args.read_only) return result('chapter', '只读核对章节，没有打开。', { items: items.filter(row => row.id === matches[0].key) })
     const row = matches[0]
+    if (!row.node?.visible || row.node.disabled) return result('chapter_unavailable', '无法确认唯一章节入口。', { noProgress: true })
     yield* click(row.document,row.node)
     for (let attempt=0; attempt<8; attempt++) {
       yield* pause(200)
