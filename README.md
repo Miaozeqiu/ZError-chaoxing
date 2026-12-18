@@ -26,7 +26,7 @@ npm test
 npm run build:publish
 ```
 
-开发者只提交源码和网站资料。推送到 `main` 后，GitHub Actions 在 Linux 上运行测试，将 `dist/release/` 中的完整网站包发布到 [release 分支](https://github.com/Miaozeqiu/ZError-chaoxing/tree/release)。每次发布记录源提交，测试或构建失败时保留上一版。PR 只校验，不发布。本地构建不会改写 `skills/` 中的文件。
+推送到 `main` 后，GitHub Actions 校验成功才会将完整网站包发布到 [GitHub Releases](https://github.com/Miaozeqiu/ZError-chaoxing/releases)。[下载最新版 experience.json](https://github.com/Miaozeqiu/ZError-chaoxing/releases/latest/download/experience.json)。附件的 `revision` 是源提交 SHA。PR 只校验，失败时保留上一版。本地运行 `npm run build:publish` 在 `dist/release/` 预览附件，无需手动提交编译产物。
 
 MIT，见 [LICENSE](LICENSE)。
 
