@@ -10,7 +10,7 @@
   },
   "scripts": {
     "build": "tsc --noEmit && node scripts/build-scripts.mjs",
-    "build:publish": "tsc --noEmit && node scripts/build-scripts.mjs --publish",
+    "build:publish": "npm run build && node scripts/stage-release.mjs",
     "dev": "node scripts/build-scripts.mjs --serve",
     "test": "node scripts/validate.mjs && npm run build && node --test scripts/*.test.mjs"
   },

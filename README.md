@@ -11,7 +11,7 @@ npm run dev
 
 网站经验地址继续使用 `http://127.0.0.1:8817/experience.json`。不增加 `/v2` 路径或版本参数。保存源码后自动重编译，下一次工具调用使用校验后的新包；当前调用固定原代码版本。修改文档下次请求即生效。
 
-`npm run build` 输出 `dist/experience.json` 与 `dist/runtime.json`；`npm run build:publish` 同时更新提交到仓库的 `skills/chaoxing/runtime.json`。只发布编译后的 IIFE、SHA-256 及严格工具定义，不向客户端下发 TypeScript 源码；没有旧版脚本产物或回退流程。包内 `apiVersion:2` 只用于格式校验。
+`npm run build` 输出 `dist/experience.json` 与 `dist/runtime.json`；`npm run build:publish` 将完整网站包整理到 `dist/release/`。只发布编译后的 IIFE、SHA-256 及严格工具定义，不向客户端下发 TypeScript 源码；没有旧版脚本产物或回退流程。包内 `apiVersion:2` 只用于格式校验。
 
 ## 工具与边界
 
@@ -24,9 +24,10 @@ npm run dev
 ```sh
 npm test
 npm run build:publish
-git diff --exit-code -- skills/chaoxing/runtime.json
 ```
 
-CI 使用与软件相同的 QuickJS 0.32、内存和执行限额运行产物，检查编译包和源码一致。发布经验仓库不会发布客户端或部署 Open 服务。MIT，见 [LICENSE](LICENSE)。
+开发者只提交源码和网站资料。推送到 `main` 后，GitHub Actions 在 Linux 上运行测试，将 `dist/release/` 中的完整网站包发布到 [release 分支](https://github.com/Miaozeqiu/ZError-chaoxing/tree/release)。每次发布记录源提交，测试或构建失败时保留上一版。PR 只校验，不发布。本地构建不会改写 `skills/` 中的文件。
+
+MIT，见 [LICENSE](LICENSE)。
 
 `sync_page` 由软件按页面生命周期自动运行，同步章节状态和分页题目；不点击、登录或调用模型。源代码、字体数据和元数据处于同一个构建图，开发热更新同时更新工具定义与资源。

@@ -55,6 +55,6 @@ test('development watch atomically updates tool schemas and automation metadata 
         child.kill('SIGTERM')
       })
     }
-    await rm(temp, { recursive: true, force: true })
+    await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
 })

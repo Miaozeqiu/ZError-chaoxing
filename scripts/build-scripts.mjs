@@ -8,7 +8,7 @@ import { createServer } from 'node:http'
 
 const root = fileURLToPath(new URL('../', import.meta.url)), out = resolve(root, 'dist')
 const site = 'chaoxing', skill = resolve(root, 'skills', site)
-const publish = process.argv.includes('--publish'), serve = process.argv.includes('--serve')
+const serve = process.argv.includes('--serve')
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 let current
 async function atomic(path, bytes) {
@@ -48,7 +48,6 @@ const options = {
       await mkdir(out, { recursive: true })
       await atomic(resolve(out, 'runtime.json'), bytes)
       await atomic(resolve(out, 'experience.json'), JSON.stringify(await experience(runtime), null, 2) + '\n')
-      if (publish) await atomic(resolve(skill, 'runtime.json'), bytes)
       current = runtime
       console.log(`${site} host API 2 ${runtime.bundle.sha256.slice(0, 12)} (${Buffer.byteLength(code)} bytes)`)
     })
