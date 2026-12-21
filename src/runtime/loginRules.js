@@ -8,7 +8,7 @@ export function observation({ origin, path, matches }) {
       query('frame_path', 'iframe#frame_content[src]')]
     if (!matches) return { rules }
     return { kind: matches[0] || (/^\/base\/?$/i.test(path) && typeof matches[1] === 'string'
-      && /^https:\/\/(?:[a-z0-9-]+\.)+chaoxing\.com\/visit\/(?:interaction|courses)\/?$/i.test(matches[1].split(/[?#]/, 1)[0])) ? 'space' : 'space_loading' }
+      && /^https:\/\/(?:[a-z0-9-]+\.)+chaoxing\.com\/(?:mooc2?-ans\/)?visit\/(?:interaction|courses)\/?$/i.test(matches[1].split(/[?#]/, 1)[0])) ? 'space' : 'space_loading' }
   }
   if (origin !== 'https://passport2.chaoxing.com') return matches ? { kind: 'other' } : { rules: [] }
   if (!/^\/login\/?$/i.test(path)) return matches ? { kind: 'passport' } : { rules: [] }

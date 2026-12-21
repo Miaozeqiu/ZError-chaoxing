@@ -43,6 +43,17 @@ test('already logged in returns immediately without requesting credentials', asy
     assert(!io.events.some(event => event.op.startsWith('credentials.')))
   } finally { io.close() }
 })
+test('login replaces the legacy form before requesting credentials and recognizes the course frame', async () => {
+  const io = host(loginHtml, 'https://passport2.chaoxing.com/login')
+  io.onClick = () => io.navigate(space + 'base', '<iframe id="frame_content" src="https://mooc2-ans.chaoxing.com/mooc2-ans/visit/interaction?from=menu"></iframe>')
+  try {
+    assert.equal((await execute('login', {}, io)).loggedIn, true)
+    const grants = io.events.filter(e => e.op === 'credentials.request')
+    assert.equal(grants.length, 1)
+    assert.equal(grants[0].args.document.url, login.entry)
+    assert.equal(io.events.filter(e => e.op === 'document.navigate').length, 1)
+  } finally { io.close() }
+})
 test('personal space with a signed iframe URL confirms login on the first observation', async () => {
   const io = host(loginHtml, loginUrl)
   io.onClick = () => io.navigate(space + 'base?from=login',

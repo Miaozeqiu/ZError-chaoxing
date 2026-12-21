@@ -8,8 +8,9 @@ license: MIT
 
 本站流程由本仓库的 `runtime.json` 提供，软件只执行通用浏览器命令、凭据隔离和权限校验。不要调用旧版平台工具或猜测宿主中有本网站专用能力。
 
-- 课程任务先进入 `https://i.chaoxing.com/`，直接调用 `browser_site_chaoxing__catalog({"kind":"courses"})`。工具内部负责切换、等待和核对学生课表。列课不要加 read_only，不要手动点课程菜单、页签或搜索。若返回 student_unconfirmed 就说明读取受阻，禁止用通用点击工具重放。只在返回 `login_required` 时调用登录工具后重新列课。
-- 从列表按用户描述、课程全名和教师选择，名称有歧义时请用户确认。打开课程用 `catalog({"kind":"courses","open_id":"所选id"})`。如需查看章节目录，同一次调用加 `include_chapters=true` 即可，返回目录和总项数，不进入小节。执行章节任务直接用 `browser_site_chaoxing__start_course` 传同一个 `open_id`，无需先打开课程。不要猜 ID 或拼网址。标识失效时重新核对返回列表；课表不可用时说明阻塞，勿反复调用。
+- 已确认在目标课程内，执行章节任务直接用 `study`。否则在学习通个人空间 `https://i.chaoxing.com/` 调用 `browser_site_chaoxing__catalog({})`，工具默认切换并只返回「我学的课」。不加 read_only，不手动点菜单或页签。只在 `login_required` 时登录。只有成功返回的列表可用于选课，读取失败不能推断没有某门课，也不要在外层页面搜索。
+- 按用户描述、课程全名和教师选择，有歧义先询问。执行章节任务直接用 `browser_site_chaoxing__start_course` 传所选 `open_id`，不预先开课或查目录。仅查看用 `catalog({"kind":"courses","open_id":"所选id"})`，加 `include_chapters=true` 可一并查看目录，不进入小节。标识失效时重新核对返回列表，不猜 ID 或拼网址。
+- `pageLoadTimedOut=true` 或 `student_unconfirmed` 时保留原页，报告阻塞，不重新导航、点击或反复读空页。用户继续时优先核对原检查点。
 - 登录入口为 `https://i.chaoxing.com/`，未登录时会跳到登录页。进入站内后直接调用 `browser_site_chaoxing__login`，无需另行安装或读取附录。账号密码只在聊天中的安全表单填写，等待用户点击「继续」。模型不会读取密码。`loggedIn=true` 即可确认。`pending` 时用 `browser_get_page` 只读核对当前标签的账号和课程菜单或退出入口，证据充分即可结束登录任务，不再填写或提交。
 - 返回 `captcha` 时识别附带的验证码原图，携带同一个 `captcha_id` 和 `captcha_code` 再调用。密码错误与验证码失效分开处理，不能重复提交错误密码。验证码变化或文档更换后重新获取。
 - 课程内查作业只用 `browser_site_chaoxing__list_homework({})`，自动打开“作业”并读取“全部”。按 progress 报告进度，deadline 为空表示列表未显示，不搜外层快照。next_offset 非负时按 offset 读完本页，has_next_page 为真再传 next_page=true 翻页。all_read 为真即可汇总。不要因同名把作业和章节测验视为同一项。

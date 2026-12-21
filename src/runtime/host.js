@@ -32,6 +32,17 @@ export function* click(document, node) {
   return yield* call('document.click', { document, selector: node.selector })
 }
 export function* pause(ms = 250) { return yield* call('browser.wait', { ms }) }
+// Probe immediately on fast pages. Only repeat observations, never a dispatched action.
+export const loadDelays = [0, 200, 400, 800, 1500, 2500, 4000, 5000, 6000, 6500, 7000, 7500]
+// A load event only wakes the next probe. It never confirms the destination.
+export function* waitForNavigation(ms) {
+  if (ms < 1500) return yield* pause(ms)
+  const event = yield { op: 'page.wait', args: { timeoutMs: ms } }
+  if (!event?.ok && event?.reason !== 'timeout') throw new Error('无法等待页面加载')
+}
+export const loadTimeout = (status, message, extra = {}) => result(status,
+  message + ' 已停止等待，请保留当前页面，稍后继续，不要重开或改用网页点击。',
+  { complete: false, noProgress: true, pageLoadTimedOut: true, ...extra })
 export function* checkpoint(state) { return yield* call('workflow.checkpoint', { state }) }
 export const child = (node, selector) => node.selector + ' :is(' + selector + ')'
 export const stableId = parts => {

@@ -124,7 +124,9 @@ test('empty, loading and interactive cards stop with no progress rather than ski
       assert.equal(result.noProgress, true)
       assert(!result.workflowContinue)
       assert(!result.complete)
-      assert.equal(io.events.filter(e => e.op === 'browser.wait').length, 5)
+      assert.equal(result.pageLoadTimedOut, true)
+      const delay = io.events.reduce((ms, e) => ms + (e.args.ms || 0), 0)
+      assert(delay >= 10000 && delay < 30000)
       assert(!io.events.some(e => e.op === 'document.click'))
     } finally { io.close() }
   }
@@ -135,6 +137,20 @@ test('a dispatched tab click that did not change the active card is never repeat
     const result = await execute('study', {current_only:true}, io)
     assert.equal(result.status, 'tab_unconfirmed')
     assert.equal(result.noProgress, true)
+    assert.equal(result.workflowPending, true)
+    assert.equal(io.checkpoint.tab, 2)
+    const retry = await execute('study', {current_only:true}, io, {state:io.checkpoint})
+    assert(retry.pageLoadTimedOut && retry.workflowPending)
+    io.child('player').onMediaEnd = () => credit(io)
+    io.onWait = () => {
+      io.onWait = () => {}
+      io.window.document.querySelector('#dct0').classList.remove('active')
+      io.window.document.querySelector('#dct1').classList.add('active')
+      io.child('cards').navigate(cardsURL(101, 1), jobs)
+    }
+    const recovered = await execute('study', {current_only:true}, io, {state:io.checkpoint})
+    assert.equal(recovered.status, 'chapter_complete')
+    assert.equal(recovered.chapter.tab, 2)
     assert.equal(io.events.filter(e => e.op === 'document.click').length, 1)
   } finally { io.close() }
 })
@@ -163,6 +179,91 @@ test('the course tree on studentstudy lists chapters and advances past completed
     assert.equal(io.events.filter(event => event.op === 'document.click').length, 1)
     assert.equal(io.checkpoint.chapter, '42:7:103')
   } finally { io.close() }
+})
+
+function pendingNavigation() {
+  const io = fixture({count: 0})
+  io.window.document.querySelector('#coursetree').insertAdjacentHTML('beforeend',
+    '<button class="posCatalog_select" id="cur102"><span class="posCatalog_name">下一节</span><span class="posCatalog_sbar">2.4</span><span class="orangeNew">1</span></button>')
+  return io
+}
+
+test('slow redirects, late sidebar and late task frame stay in one study call', async () => {
+  const io = pendingNavigation()
+  let elapsed = 0, clicked = false, active = false, loaded = false
+  io.child('player').onMediaEnd = () => credit(io)
+  io.onClick = node => { assert.equal(node.id, 'cur102'); clicked = true }
+  io.onWait = delay => {
+    assert(clicked)
+    elapsed += delay
+    if (elapsed >= 11931 && io.window.location.href !== chapterURL(102)) io.navigate(chapterURL(102), '')
+    if (elapsed >= 27460 && !active) {
+      active = true
+      io.window.document.body.innerHTML = markup().replaceAll('cur101', 'cur102')
+    }
+    if (elapsed >= 33000 && !loaded) {
+      loaded = true
+      io.child('cards').navigate(cardsURL(102), jobs)
+    }
+  }
+  try {
+    const result = await execute('study', {}, io)
+    assert.equal(result.status, 'directory_unconfirmed')
+    assert(loaded && elapsed < 42000)
+    assert.equal(io.events.filter(e => e.op === 'document.click').length, 1)
+    assert.equal(io.events.filter(e => e.op === 'media.play').length, 1)
+    assert(!io.events.some(e => e.op === 'document.navigate'))
+  } finally { io.close() }
+})
+
+test('a stalled chapter keeps the exact target, even if its old directory is still visible on resume', async () => {
+  const io = pendingNavigation()
+  try {
+    const first = await execute('study', {}, io)
+    assert.equal(first.status, 'chapter_unconfirmed')
+    assert(first.workflowPending && first.pageLoadTimedOut && first.noProgress && !first.workflowContinue)
+    assert.equal(io.checkpoint.chapter, '42:7:102')
+    const elapsed = io.events.reduce((ms, e) => ms + (e.args.ms || e.args.timeoutMs || 0), 0)
+    assert(elapsed >= 30000 && elapsed < 45000)
+    io.onWait = () => io.navigate(chapterURL(102), markup(0).replaceAll('cur101', 'cur102'))
+    const second = await execute('study', {}, io, {state:io.checkpoint})
+    assert.equal(second.status, 'directory_unconfirmed')
+    assert.equal(second.chapter.key, '42:7:102')
+    assert.equal(io.events.filter(e => e.op === 'document.click').length, 1)
+    assert(!io.events.some(e => e.op === 'document.navigate' || e.op === 'media.play'))
+  } finally { io.close() }
+})
+
+test('load events wake the observer early but the old chapter is not accepted', async () => {
+  const io = pendingNavigation()
+  let signals = 0
+  io.onPageWait = () => {
+    if (++signals === 2) io.navigate(chapterURL(102), markup(0).replaceAll('cur101', 'cur102'))
+    return {ok:true, event:'page.loaded'}
+  }
+  try {
+    const result = await execute('catalog', {kind:'chapters', open_id:'42:7:102'}, io)
+    assert.equal(result.status, 'opened')
+    assert.equal(signals, 2)
+    assert.equal(io.events.filter(e => e.op === 'document.click').length, 1)
+  } finally { io.close() }
+})
+
+test('chapter-only navigation waits for its target and never studies or acts on another course', async () => {
+  for (const changed of [false, true]) {
+    const io = pendingNavigation()
+    let elapsed = 0
+    io.onWait = delay => {
+      elapsed += delay
+      if (elapsed >= 12000) io.navigate(changed ? chapterURL(102).replace('42', '99') : chapterURL(102), markup().replaceAll('cur101', 'cur102'))
+    }
+    try {
+      const result = await execute('catalog', {kind:'chapters', open_id:'42:7:102'}, io)
+      assert.equal(result.status, changed ? 'workflow_mismatch' : 'opened')
+      assert.equal(io.events.filter(e => e.op === 'document.click').length, 1)
+      assert(!io.events.some(e => e.op.startsWith('media.')))
+    } finally { io.close() }
+  }
 })
 
 test('ambiguous or unrelated course trees never cause a navigation', async () => {

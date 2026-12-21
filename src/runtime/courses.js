@@ -1,4 +1,4 @@
-import { DocumentChanged, call, child, documents, nodes, query, one, click, pause, clean, stableId, result, urlParts } from './host.js'
+import { DocumentChanged, call, child, documents, nodes, query, one, pause, clean, stableId, result, urlParts, loadDelays, loadTimeout, sameDocument, waitForNavigation } from './host.js'
 export const courseRules = {
   active: '.tab-item.current, .tab-item.active, .tab-item.selected', type: '#courseType', student: '.tab-item[coursetype="1"]',
   // The li elements inside a modern card are its action menu, not courses.
@@ -46,16 +46,22 @@ function* isStudent(document) {
 const problem = (status, message, extra = {}) => result(status, message, { noProgress: true, ...extra })
 const studentUnavailable = () => problem('student_unconfirmed', '无法确认学生课表，未返回任何课程。请报告课表暂不可用，不要自行切换页面。')
 
-// A dispatched tab click can precede the iframe's event handlers. Re-query
-// the current document before retrying, and never infer the role from a click.
+// Re-select only when the host can prove the old click was never dispatched.
+function* selectTab(document, node) {
+  const reply = yield { op: 'document.click', args: { document, selector: node.selector } }
+  if (reply?.dispatched === false && ['stale','not_found'].includes(reply.reason)) throw new DocumentChanged()
+  return reply?.ok === true && !reply.error && !reply.denied
+}
 function* studentPage(args) {
-  let navigated = false, entered = false, switches = 0, checkAfter = 0
-  for (let attempt = 0; attempt < 16; attempt++) {
-    if (attempt) yield* pause(250)
+  let navigated = false, entered = false, switched, checkAfter = 0
+  for (const [attempt, delay] of loadDelays.entries()) {
+    if (delay) yield* pause(delay)
     try {
       const all = yield* documents(), root = all[0]
       if (/^https:\/\/passport2\.chaoxing\.com\//.test(root.url)) return { error: result('login_required', '请先用本站登录工具确认登录。') }
       const pages = all.filter(document => /\/(?:visit\/(?:interaction|courses)|courselist)(?:[/?#]|$)/i.test(document.url))
+      if (args.open_id && !pages.length && courseIdentity(root.url)?.clazz) return { error: problem('course_open',
+        '已在课程内，未重开课表。若已核实这是目标课程，执行章节任务用 study，仅看目录用 catalog(kind=chapters)。换课需重新列课。') }
       if (pages.length > 1) continue
       const document = pages[0] || root
       // In the personal space, the course tabs live inside the course frame.
@@ -65,20 +71,19 @@ function* studentPage(args) {
       if (attempt < checkAfter) continue
 
       const tab = shellOnly ? undefined : yield* one(document, courseRules.student, true)
-      if (tab && !tab.disabled && switches < 2) {
-        yield* click(document, tab)
-        switches++
-        checkAfter = attempt + 3
+      if (tab && !tab.disabled && !sameDocument(document, switched)) {
+        if (!(yield* selectTab(document, tab))) return { error: studentUnavailable() }
+        switched = document
+        checkAfter = attempt + 2
         continue
       }
       // Recover a stuck course frame through the space menu once, then locate
       // the student tab afresh. Never reload the source of an already chosen id.
-      if (args.open_id || entered || (pages.length && switches < 2 && attempt < 4)) continue
+      if (args.open_id || entered || (pages.length && attempt < 6)) continue
       const entry = yield* one(root, '#zne_kc_icon', true)
       if (entry && !entry.disabled) {
-        yield* click(root, entry)
+        if (!(yield* selectTab(root, entry))) return { error: studentUnavailable() }
         entered = true
-        switches = 0
       } else if (!navigated && !pages.length && !/^https:\/\/i(?:\.mooc)?\.chaoxing\.com\//.test(root.url)) {
         yield* call('document.navigate', { document: root, url: 'https://i.chaoxing.com/' })
         navigated = true
@@ -87,14 +92,38 @@ function* studentPage(args) {
       if (!(error instanceof DocumentChanged)) throw error
     }
   }
-  return { error: studentUnavailable() }
+  return { error: loadTimeout('student_unconfirmed', '未等到可确认的学生课表，没有读取教师课程。') }
 }
 
 export function* courseCatalog(args) {
-  const view = yield* studentPage(args)
-  if (view.error) return view.error
-  const { root, document } = view
-  for (let attempt = 0; ; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const view = yield* studentPage(args)
+    if (view.error) return view.error
+    try { return yield* readCourses(args, view) }
+    catch (error) {
+      if (!(error instanceof DocumentChanged)) throw error
+    }
+  }
+  return loadTimeout('student_unconfirmed', '课表文档持续变化，未确认学生课程。')
+}
+function* readCourses(args, view) {
+  const { root } = view
+  let { document } = view
+  for (const delay of loadDelays) {
+    if (delay) {
+      yield* pause(delay)
+      const all = yield* documents()
+      if (!sameDocument(root, all[0])) return studentUnavailable()
+      const frame = all.find(row => row.frameId === document.frameId && row.url === document.url)
+      // The personal space may replace the iframe itself, including its id
+      // or URL. Re-discover the student view instead of polling a dead frame.
+      if (!frame) throw new DocumentChanged()
+      if (!(yield* isStudent(frame))) {
+        if (!sameDocument(document, frame)) throw new DocumentChanged()
+        continue
+      }
+      document = frame
+    }
     const found = [], seen = new Set(); let offset = 0, processed = 0, truncated = false, unread = false
     while (offset >= 0 && processed < 80) {
       const page = yield* query(document, courseRules.rows, 40, offset, ['data-href','data-url','onclick'])
@@ -128,17 +157,16 @@ export function* courseCatalog(args) {
     }
     // Recheck after async page updates, before returning names or navigating.
     if (!(yield* isStudent(document))) return studentUnavailable()
-    if (!found.length && attempt < 4) { yield* pause(250); continue }
+    if (!found.length) continue
     truncated ||= offset >= 0 || unread
     if (!args.open_id) truncated ||= (yield* nodes(document, courseRules.more)).some(node => node.visible && !node.disabled)
-    if (!found.length) return problem('courses_unavailable', '暂未识别到可用的学生课程，不能据此认定没有课程。请报告课表读取受阻，不要重复搜索。', { items: [], total: 0 })
     const publicItems = found.map(({ target, ...item }) => item)
     // A name is only a search hint for the agent. A navigation requires the
     // exact fingerprint of a row in this document, re-read on every call.
     if (!args.open_id) {
       const start = args.offset || 0
-      const message = (truncated ? '只列出当前可识别的学生课程，存在未读内容。' : '已读取学生课程。') +
-        '按课名和教师选择，有歧义先询问。打开用 catalog({"kind":"courses","open_id":"所选id"})，要查看目录同时加 include_chapters=true。执行章节任务直接用 start_course(open_id=所选id)。'
+      const message = (truncated ? '「我学的课」存在未读内容。' : '已读取「我学的课」。') +
+        '按课名和教师选择，有歧义先询问。执行章节任务直接用 start_course(open_id=所选id)，不预先打开。仅查看用 catalog({"kind":"courses","open_id":"所选id"})，要查看目录同时加 include_chapters=true。'
       return result('listed', message, { items: publicItems.slice(start, start + 40), total: found.length,
         next_offset: start + 40 < found.length ? start + 40 : -1 })
     }
@@ -147,12 +175,13 @@ export function* courseCatalog(args) {
     const selected = matches[0]
     if (args.read_only) return result('course', '只读核对课程，没有打开。', { items: publicItems.filter(row => row.id === selected.id) })
     yield* call('document.navigate', { document: root, url: selected.target.url })
-    for (let wait = 0; wait < 12; wait++) {
+    for (const wait of loadDelays) {
+      if (wait) yield* waitForNavigation(wait)
       const current = (yield* documents())[0], identity = courseIdentity(current.url)
       if (identity?.courseId === selected.target.courseId && (!selected.target.clazz || identity.clazz === selected.target.clazz) && !/\/visit\/stucoursemiddle/i.test(current.url)) return result('opened', '已核对进入目标学生课程。查看目录用 catalog({"kind":"chapters"})，无需传课程 id，工具仅展开目录。', { items: publicItems.filter(row => row.id === selected.id) })
       if (/passport2\.chaoxing\.com/.test(current.url)) return result('login_required', '打开课程后需要重新登录；未声称已进入。')
-      yield* pause(200)
     }
-    return problem('landing_unconfirmed', '已发出打开请求，但落地课程尚未确认；请读取实际页面。')
+    return loadTimeout('landing_unconfirmed', '已发出打开请求，但未等到目标课程。')
   }
+  return loadTimeout('courses_unavailable', '学生课表暂未显示可用课程，不能据此认定没有课程。')
 }

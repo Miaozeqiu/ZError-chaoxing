@@ -104,12 +104,15 @@ export function* loginFlow(args) {
   } else if (login.modern && !state.modern) {
     yield* call('document.navigate', { document: state.document, url: login.entry })
   }
-  for (let i = 0; i < 12 && !['form', 'rejected'].includes(state.kind); i++) {
+  // The old login URL may already contain a form. Bind credentials only after
+  // the requested replacement document has appeared.
+  const ready = () => ['form', 'rejected'].includes(state.kind) && (!login.modern || state.modern)
+  for (let i = 0; i < 12 && !ready(); i++) {
     yield* pause(); state = yield* observe()
     if (state.kind === 'space') return result('logged_in', '已核对登录状态。', { loggedIn: true })
     if (state.kind === 'challenge') return result('verification_required', '请在网页完成验证。', { loggedIn: false })
   }
-  if (!['form', 'rejected'].includes(state.kind)) return result('unrecognized', '尚未确认登录表单，请核对当前页面。', { loggedIn: false })
+  if (!ready()) return result('unrecognized', '尚未确认登录表单，请核对当前页面。', { loggedIn: false })
   yield* fill(state, args.replace_credentials === true || state.rejection === 'credentials' || state.rejected === true)
   const filled = yield* observe(true)
   if (!sameDocument(filled.document, state.document)) return result('stale', '安全填写后表单已改变，请重新核对。', { loggedIn: false })

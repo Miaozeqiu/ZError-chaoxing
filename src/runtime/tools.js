@@ -9,7 +9,7 @@ const question = object({ actual, listening_id: text, listening_groups: integer(
   blanks: array(object({ index: integer(1, 16), filled: flag }, ['index', 'filled']), 16), reviewAnswer: text,
 }, ['id', 'number', 'stem', 'type', 'supported', 'visual', 'options', 'blanks', 'reviewAnswer'])
 const chapter = object({ key: text, course_key: text, title: text, number: text, tab: integer(1,40), total_tabs: integer(0,40), remaining: integer(-1,10000), complete: flag, loaded: flag, content_only: flag, jobs: array(item,40) })
-const result = object({ chapter, noProgress: flag, status: text, message: text, loggedIn: flag, captchaImage: text, captcha_id: text,
+const result = object({ chapter, noProgress: flag, pageLoadTimedOut: flag, status: text, message: text, loggedIn: flag, captchaImage: text, captcha_id: text,
   items: array(item, 40), questions: array(question, 8), total: integer(0, 1000000), next_offset: integer(-1, 10000),
   assignment_id: text, title: text, retryAfterMs: integer(0, 30000), complete: flag, workflowPending: flag, workflowContinue: flag, topic: text, discussion_id: text, replies: array(text, 6),
 }, ['status', 'message'])
@@ -20,7 +20,7 @@ const homeworkResult = object(Object.fromEntries(['status', 'message', 'noProgre
 const read = ['document.list', 'document.frames', 'document.query', 'document.value', 'document.glyphs', 'resource.read', 'browser.wait'], wait = ['browser.wait'], click = ['document.click']
 const tool = (name, description, properties, required, commands, output = result, argumentHint) => ({
   name, description, parameters: { ...object(properties, required), ...(argumentHint ? { description: argumentHint } : {}) },
-  result: output, commands: [...new Set(commands)],
+  result: output, commands: [...new Set(commands), ...(['catalog', 'start_course', 'study'].includes(name) ? ['page.wait'] : [])],
 })
 const range = object({ start: integer(1,10000), end: integer(1,10000) }, ['start','end'])
 const service = ['service.session','service.check','service.request','service.read','state.read','state.write','payload.from_state']
@@ -37,8 +37,8 @@ export const tools = [
   tool('list_homework', '在当前学生课程查询作业、未交作业、进度或截止时间。首次传 {}，自动切到作业并读取全部筛选，不打开作业、不进入答题。progress 为平台完成数和总数。deadline 为空表示列表未显示，不搜外层页面。all_read=true 即可汇总，否则先按 next_offset 分批，再按 has_next_page 传 next_page=true。不能按同名关联章节测验。',
     { offset: integer(0, 10000), next_page: flag }, [], ['document.list', 'document.query', 'document.click', 'browser.wait'], homeworkResult,
     '第一次查询直接传空对象 {}，不要加 parameters 或其他外层字段。仅续读时传 {"offset":40} 或 {"next_page":true}。'),
-  tool('catalog', '列课只传 kind=courses，工具自动打开学生课表并处理切换，无需点菜单或页签。再用 kind=courses 和 open_id=所选条目.id 打开课程，附加 include_chapters=true 可一并查看目录，不进入小节。已在课程内用 kind=chapters 展开目录，open_id 仅用于选具体小节。查询作业列表直接用 list_homework。仅在需要进入具体作业时用 kind=homework 和列表中的 open_id。read_only=true 禁止导航和展开。',
-    { read_only: flag, kind: { type: 'string', enum: ['courses', 'homework', 'chapters'] }, offset: integer(0, 10000), title: text, open_id: text, include_chapters: flag, next_page: flag }, ['kind'], [...read, ...click, ...wait, 'document.compare', 'document.navigate'], catalogResult),
+  tool('catalog', '默认传 {} 自动切换并只返回「我学的课」，兼容 kind=courses。执行章节任务从列表选定后直接 start_course，无需先打开。仅查看课程用 kind=courses 和 open_id=所选条目.id，附加 include_chapters=true 可一并查看目录，不进入小节。已在课程内用 kind=chapters 展开目录，open_id 仅用于选具体小节。查询作业用 list_homework。进入作业用 kind=homework 和列表中的 open_id。read_only=true 禁止导航和展开。',
+    { read_only: flag, kind: { type: 'string', enum: ['courses', 'homework', 'chapters'] }, offset: integer(0, 10000), title: text, open_id: text, include_chapters: flag, next_page: flag }, [], [...read, ...click, ...wait, 'document.compare', 'document.navigate'], catalogResult),
   tool('read_questions', '只读当前作业或章节测验的小批题干、选项、实填值与解析，每次最多八题。听力题用 transcribe=true 获取本题音频的英文转写，未取到或不能核对小题时不要猜。听力题有 listening_id 时可核实每组后用 answer_questions，supported=false 不排除有完整分组和音频的听力题。保留 question id 用于填写；含图、截断、低置信度字体或复杂题型不自动填写。用户要求自动作答时使用 auto_answer。',
     { question_range: range, assignment_id: text, offset: integer(0, 10000), limit: integer(1, 8), transcribe: flag }, [], [...read, 'document.compare', 'questions.publish', 'media.transcribe']),
   tool('answer_questions', '填写 Agent 已核实的答案并逐题回读。使用 read_questions 刚返回的 question_id 和当前选项字母或 blanks。听力组合题还须带转写返回的 listening_id，choices 按小题顺序填带组号的选项键，每组一个。保留冲突的已有作答，拒绝变化的题目和不支持题型。仅当 save_draft=true 且本批听力题全部核实，才点击当前章节测验的暂时保存，不交卷。',

@@ -19,6 +19,35 @@ test('course names and teachers are read from the actual student iframe, and onl
     assert(io.window.location.href.includes('courseid=42'))
   } finally { io.close() }
 })
+test('empty student frame can reload and receive delayed rows without re-opening the menu', async () => {
+  const io = fixture(list(''))
+  let elapsed = 0
+  io.onWait = delay => {
+    elapsed += delay
+    const frame = io.child('courses')
+    frame.reload()
+    if (elapsed >= 15000) frame.window.document.body.innerHTML = list(card(42, '示例课程甲', '张老师'))
+  }
+  try {
+    const result = await execute('catalog', {kind:'courses'}, io)
+    assert.equal(result.status, 'listed')
+    assert.equal(result.items[0].title, '示例课程甲')
+    assert(!io.events.some(e => e.op === 'document.click' || e.op === 'document.navigate'))
+  } finally { io.close() }
+})
+
+test('fast course selection does not wait or replay start_course from inside a course', async () => {
+  const io = fixture(list(card(42, '示例课程甲', '张老师')))
+  try {
+    const listed = await execute('catalog', {kind:'courses'}, io)
+    const open_id = listed.items[0].id
+    io.navigate('https://mooc1.chaoxing.com/mycourse/stu?courseid=42&clazzid=7', '')
+    const result = await execute('start_course', {open_id}, io)
+    assert.equal(result.status, 'course_open')
+    assert(!io.events.some(e => ['document.click', 'document.navigate', 'browser.wait'].includes(e.op)))
+  } finally { io.close() }
+})
+
 test('teacher courses are not used; a unique student tab is clicked before rereading', async () => {
   const io = fixture('<div class="tab-item current" coursetype="2">我教的课</div><button class="tab-item" coursetype="1">我学的课</button><ul id="courselistArea">' + card(99, '教师课程', '教研组') + '</ul>')
   io.child('courses').onClick = () => { io.child('courses').window.document.body.innerHTML = list(card(42, '学生课程', '张老师')) }
@@ -70,6 +99,66 @@ test('switch once, wait for student cards, and use the exact returned id only', 
 
 const teachingView = '<div class="tab-item current" coursetype="0">我教的课</div><button class="tab-item" coursetype="1">我学的课</button><ul id="courselistArea">' + card(99, '不应返回的课', '教师') + '</ul>'
 
+test('catalog defaults to student courses and reselects a tab replaced before dispatch', async () => {
+  for (const reason of ['stale', 'not_found']) {
+    const io = fixture(teachingView)
+    const frame = io.child('courses'), invoke = frame.execute
+    let replaced = false, clicks = 0
+    frame.execute = (op, args) => {
+      if (!replaced && op === 'document.click') {
+        replaced = true
+        frame.reload()
+        return {ok:false, dispatched:false, reason, error:'页面文档已更换'}
+      }
+      return invoke(op, args)
+    }
+    frame.onClick = () => { clicks++; frame.window.document.body.innerHTML = list(card(42, '示例课程甲', '老师')) }
+    try {
+      const result = await execute('catalog', {}, io)
+      assert.equal(result.status, 'listed')
+      assert.deepEqual(result.items.map(row => row.title), ['示例课程甲'])
+      assert.equal(clicks, 1)
+      const attempts = io.events.filter(e => e.op === 'document.click')
+      assert.equal(attempts.length, 2)
+      assert.notEqual(attempts[0].args.document.loaderId, attempts[1].args.document.loaderId)
+    } finally { io.close() }
+  }
+})
+
+test('an uncertain student tab click cannot be replayed or treated as an empty list', async () => {
+  const io = fixture(teachingView)
+  const frame = io.child('courses'), invoke = frame.execute
+  frame.execute = (op, args) => op === 'document.click'
+    ? {ok:false, reason:'stale', resultUncertain:true} : invoke(op, args)
+  try {
+    const result = await execute('catalog', {}, io)
+    assert.equal(result.status, 'student_unconfirmed')
+    assert.equal(result.items, undefined)
+    assert.equal(io.events.filter(e => e.op === 'document.click').length, 1)
+  } finally { io.close() }
+})
+
+test('student iframe replaced while reading rows is verified again before any course is returned', async () => {
+  const io = fixture(list(card(11, '旧课程', '老师')))
+  const frame = io.child('courses'), invoke = frame.execute
+  let changed = false
+  frame.execute = (op, args) => {
+    if (!changed && op === 'document.query' && args.selector.includes('courselistArea')) {
+      changed = true
+      frame.reload()
+      frame.window.document.body.innerHTML = teachingView
+      return {ok:false,reason:'document_changed'}
+    }
+    return invoke(op, args)
+  }
+  frame.onClick = () => { frame.window.document.body.innerHTML = list(card(42, '示例课程甲', '老师')) }
+  try {
+    const result = await execute('catalog', {}, io)
+    assert.deepEqual(result.items.map(row => row.title), ['示例课程甲'])
+    assert.equal(io.events.filter(e => e.op === 'document.click').length, 1)
+  } finally { io.close() }
+})
+
 test('the personal space can load its menu late and replace the frame during selection', async () => {
   const io = framedHost('', url, [{id:'courses', selector:'#frame_content', url:'https://mooc1.chaoxing.com/visit/interaction', html:teachingView}])
   let waits = 0, replaced = false
@@ -92,6 +181,36 @@ test('the personal space can load its menu late and replace the frame during sel
     assert(replaced)
     assert.deepEqual(listed.items.map(row => row.title), ['英语'])
     assert.deepEqual(io.events.filter(e => e.op === 'document.click').map(e => e.args.document.frameId), ['root','courses'])
+  } finally { io.close() }
+})
+
+test('an empty student list replaced by a new iframe is rediscovered and the new role is checked', async () => {
+  const io = framedHost('<iframe id="before"></iframe>', url, [
+    { id:'before', selector:'#before', url:listURL, html:list('') },
+    { id:'after', selector:'#after', url:'https://mooc2-ans.chaoxing.com/mooc2-ans/visit/interaction?new=1', html:teachingView },
+  ])
+  let waits = 0
+  io.onWait = () => {
+    if (++waits === 1) io.window.document.body.innerHTML = '<iframe id="after"></iframe>'
+  }
+  const frame = io.child('after')
+  frame.onClick = () => { frame.window.document.body.innerHTML = list(card(42, '示例课程甲', '老师')) }
+  try {
+    const result = await execute('catalog', {}, io)
+    assert.deepEqual(result.items.map(row => row.title), ['示例课程甲'])
+    assert.deepEqual(io.events.filter(e => e.op === 'document.click').map(e => e.args.document.frameId), ['after'])
+    assert(waits < 4)
+  } finally { io.close() }
+})
+
+test('a student card rendered before its link is not treated as an empty course list', async () => {
+  const io = fixture(list('<li><h3>示例课程甲</h3></li>'))
+  io.onWait = () => { io.child('courses').window.document.body.innerHTML = list(card(42, '示例课程甲', '老师')) }
+  try {
+    const result = await execute('catalog', {}, io)
+    assert.equal(result.status, 'listed')
+    assert.deepEqual(result.items.map(row => row.title), ['示例课程甲'])
+    assert(!io.events.some(e => e.op === 'document.click' || e.op === 'document.navigate'))
   } finally { io.close() }
 })
 
@@ -139,7 +258,8 @@ test('when no switch takes effect the adapter stops without reading teacher card
     const result = await execute('catalog', {kind:'courses'}, io)
     assert.equal(result.status, 'student_unconfirmed')
     assert.equal(result.items, undefined)
-    assert.equal(io.events.filter(e => e.op === 'document.click').length, 2)
+    assert.equal(io.events.filter(e => e.op === 'document.click').length, 1)
+    assert.equal(result.pageLoadTimedOut, true)
     assert(!io.events.some(e => e.args.selector?.includes('courselistArea')))
   } finally { io.close() }
 })
@@ -158,6 +278,8 @@ test('stale row or guessed name cannot navigate, and empty lists report no progr
     const empty = await execute('catalog', {kind:'courses'}, io)
     assert.equal(empty.status, 'courses_unavailable')
     assert.equal(empty.noProgress, true)
+    assert.equal(empty.total, undefined)
+    assert.equal(empty.items, undefined)
     assert(!io.events.some(e => e.op === 'document.navigate'))
   } finally { io.close() }
 })

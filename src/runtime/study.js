@@ -1,7 +1,7 @@
-import { DocumentChanged, sameDocument, call, documents, nodes, one, click, pause, checkpoint, stableId, result, urlParts } from './host.js'
+import { DocumentChanged, sameDocument, call, documents, nodes, one, click, pause, checkpoint, stableId, result, urlParts, loadDelays, loadTimeout } from './host.js'
 import { chapter, viewer, discussion } from './rules.js'
 import { chapterRules } from './chapters.ts'
-import { readChapterState, directoryState, publicChapter, taskDocuments } from './chapterState.js'
+import { readChapterState, directoryState, publicChapter, taskDocuments, waitForChapter } from './chapterState.js'
 import { courseIdentity, courseCatalog } from './courses.js'
 
 export function* readViewer(document, args) {
@@ -64,9 +64,12 @@ function report(state, status, message, extra = {}) {
 }
 export function* openDirectory(expected) {
   let requested = false
-  for (let attempt = 0; attempt < 12; attempt++) {
+  for (const delay of loadDelays.slice(0, 10)) {
+    if (delay) yield* pause(delay)
     try {
-      const all = yield* documents(), directory = yield* directoryState(expected, all)
+      const all = yield* documents(), root = courseIdentity(all[0].url)
+      if (root?.clazz && root.key !== expected) return { error: 'workflow_mismatch' }
+      const directory = yield* directoryState(expected, all)
       if (!directory.error && directory.chapters.length) return directory
       if (directory.error && directory.error !== 'directory_unavailable') return directory
       if (!requested && directory.error) {
@@ -85,12 +88,12 @@ export function* openDirectory(expected) {
     } catch (error) {
       if (!(error instanceof DocumentChanged)) throw error
     }
-    yield* pause(attempt < 3 ? 200 : 500)
   }
-  return { error: 'directory_unavailable' }
+  return { error: 'directory_unavailable', timedOut: true }
 }
 function* advanceCourse(state, args) {
   const directory = yield* openDirectory(state.key?.split(':').slice(0, 2).join(':') || state.courseKey)
+  if (directory.timedOut) return loadTimeout(directory.error, '未等到目标课程的章节目录。', { workflowPending: Boolean(args.open_id) })
   if (directory.error) return report(state, directory.error, '未确认完整学生章节目录，停止自动跳转。', { complete: false, noProgress: true })
   const rows = directory.chapters, scope = args.chapter_range
   const eligible = scope ? rows.filter(row => { const number = Number(row.number); return Number.isInteger(number) && number >= scope.start && number <= scope.end }) : rows
@@ -105,16 +108,7 @@ function* advanceCourse(state, args) {
   if (!next.node?.visible || next.node.disabled) return report(state, 'chapter_unavailable', '待完成章节没有唯一可用的打开控件。', { complete: false })
   yield* checkpoint({ phase: 'opening_chapter', course: directory.courseKey, chapter: next.key })
   yield* click(next.document, next.node)
-  for (let wait = 0; wait < 8; wait++) {
-    yield* pause(200)
-    try {
-      const current = yield* readChapterState()
-      if (!current.error && current.key === next.key) return null
-    } catch (error) {
-      if (!(error instanceof DocumentChanged)) throw error
-    }
-  }
-  return report(state, 'chapter_unconfirmed', '打开请求已发出，目标章节尚未确认。', { complete: false })
+  return { targetKey: next.key }
 }
 function* jobDocument(job) {
   // A visible quiz/discussion needs only an ownership check. Avoid scrolling
@@ -126,10 +120,11 @@ function* jobDocument(job) {
     if (frame.documents?.length > 1) return null
   }
   yield* call('document.reveal', target)
-  for (let attempt = 0; attempt < 4; attempt++) {
+  for (const delay of loadDelays.slice(0, 9)) {
+    if (delay) yield* pause(delay)
     const frame = yield* call('document.frames', { document: job.document, selector: job.selector })
     if (frame.documents?.length === 1 && (yield* one(job.document, job.selector))) return frame.documents[0]
-    yield* pause(200)
+    if (frame.documents?.length > 1) return null
   }
   return null
 }
@@ -153,9 +148,9 @@ function* playbackTarget(document) {
 // replay a click. A non-task card needs two consistent observations.
 function* settleTab(initial, target) {
   let state = initial
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (const delay of loadDelays.slice(1, 10)) {
     if (state.tab === target && state.loaded && !state.contentOnly) return state
-    yield* pause(attempt < 2 ? 350 : 700)
+    yield* pause(delay)
     let next
     try { next = yield* readChapterState() }
     catch (error) {
@@ -168,7 +163,7 @@ function* settleTab(initial, target) {
       state.contentOnly && state.tab === target && sameDocument(state.cards, next.cards)))) return next
     state = next
   }
-  return null
+  return { timedOut: true }
 }
 
 const stalled = (state, status, message) => report(state, status,
@@ -176,20 +171,32 @@ const stalled = (state, status, message) => report(state, status,
 
 export function* studyFlow(args, resume) {
   const restored = resume?.state
+  let opening = ['opening_chapter', 'opening_tab'].includes(restored?.phase) ? restored.chapter : ''
+  let hasCheckpoint = Boolean(restored || args.open_id)
   let expected = args.current_only && typeof restored?.chapter === 'string' ? restored.chapter : '', previous = '', stagnant = 0
   let verified, passedContent = false
   if (restored?.phase === 'reading') previous = restored.position || ''
   for (let step = 0; step < 12; step++) {
-    let state = verified || (yield* readChapterState())
+    let state = verified || (opening ? {} : yield* readChapterState())
+    if (opening || (!args.read_only && state.targetKey)) {
+      hasCheckpoint ||= Boolean(opening)
+      const target = opening || state.targetKey
+      if (expected && target !== expected) return stalled(state, 'chapter_changed', '当前章节已变化。')
+      state = yield* waitForChapter(target, step === 0 && Boolean(restored))
+      if (state.error === 'chapter_unconfirmed') return loadTimeout(state.error, '尚未等到目标章节加载完成。', { workflowPending: hasCheckpoint })
+      if (state.error) return report(state, state.error, '无法唯一确认目标章节，没有重放跳转。', { complete: false, noProgress: true, workflowPending: Boolean(opening) })
+      opening = ''
+    }
     const settled = Boolean(verified)
     verified = undefined
     if (restored?.course && courseIdentity(state.all?.[0]?.url || state.root?.url || '')?.key !== restored.course) return report(state, 'workflow_mismatch', '当前页面不再属于原课程；没有重放导航或播放。', { complete: false, workflowPending: true })
     if (state.error) {
-      if (args.read_only || args.current_only || expected) return report(state, state.error, '当前章节身份尚未确认，没有操作其他文档。', { complete: false })
+      if (state.error !== 'chapter_unavailable' || args.read_only || args.current_only || expected) return report(state, state.error, '当前章节身份尚未确认，没有操作其他文档。', { complete: false })
       const all = state.all || (yield* documents()), course = courseIdentity(all[0].url)
       if (!course?.clazz) return report(state, state.error, '请先进入目标学生课程。', { complete: false })
       const advanced = yield* advanceCourse({ ...state, courseKey: course.key }, args)
-      if (advanced) return advanced
+      if (!advanced.targetKey) return advanced
+      opening = advanced.targetKey
       continue
     }
     if (expected && state.key !== expected) return report(state, 'chapter_changed', '章节已变化，请重新核对请求范围。', { complete: false })
@@ -200,19 +207,24 @@ export function* studyFlow(args, resume) {
       if (!Number.isInteger(number) || number < range.start || number > range.end) {
         if (args.current_only) return report(state, 'range_unconfirmed', '当前章节不在已确认的请求范围内。', { complete: false })
         const advanced = yield* advanceCourse(state, args)
-        if (advanced) return advanced
+        if (!advanced.targetKey) return advanced
+        opening = advanced.targetKey
         expected = ''; continue
       }
     }
-    if (!settled && !state.complete && (!state.loaded || state.contentOnly)) {
-      const ready = yield* settleTab(state, state.tab)
+    const pendingTab = step === 0 && restored?.phase === 'opening_tab' && restored.tab
+    if (!settled && !state.complete && (pendingTab || !state.loaded || state.contentOnly)) {
+      if (pendingTab && state.tab !== pendingTab && state.tab !== pendingTab - 1) return stalled(state, 'tab_changed', '当前页签已变化。')
+      const ready = yield* settleTab(state, pendingTab || state.tab)
+      if (ready?.timedOut) return loadTimeout('chapter_loading', '未等到当前章节的任务内容。', { chapter: publicChapter(state), workflowPending: hasCheckpoint })
       if (!ready) return stalled(state, 'chapter_loading', '未能确认当前页签的内容或任务归属。')
       state = ready
     }
     if (state.complete) {
       if (args.current_only) return report(state, 'chapter_complete', '已观察到当前章节任务计数为零或明确完成标记。')
       const advanced = yield* advanceCourse(state, args)
-      if (advanced) return advanced
+      if (!advanced.targetKey) return advanced
+      opening = advanced.targetKey
       expected = ''; previous = ''; stagnant = 0; continue
     }
     const job = state.jobs.find(row => !row.done)
@@ -220,15 +232,18 @@ export function* studyFlow(args, resume) {
       const next = state.tabs[state.tab]
       if (!next?.visible || next.disabled || /(?:^|\s)disabled(?:\s|$)/.test(next.attributes.class) || next.attributes['aria-disabled'] === 'true') return stalled(state, 'awaiting_credit', '没有可继续的页签，章节计数尚未确认完成。')
       passedContent ||= Boolean(state.contentOnly)
+      yield* checkpoint({ phase: 'opening_tab', course: state.key.split(':').slice(0,2).join(':'), chapter: state.key, tab: state.tab + 1 })
+      hasCheckpoint = true
       yield* click(state.document, next)
       verified = yield* settleTab(state, state.tab + 1)
+      if (verified?.timedOut) return loadTimeout('tab_unconfirmed', '未等到目标页签的任务内容。', { chapter: publicChapter(state), workflowPending: true })
       if (!verified) return stalled(state, 'tab_unconfirmed', '已请求切换，未确认目标页签和所属任务。')
       continue
     }
     if (!job.selector || job.kind === 'unknown') return report(state, 'unsupported_task', '存在未识别的真实任务点，请核对当前页面。', { noProgress: true })
     if (args.video_only && job.kind !== 'video') return report(state, 'needs_' + job.kind, '当前待完成任务不是视频。')
     const document = yield* jobDocument(job)
-    if (!document) return stalled(state, 'task_loading', '当前任务点的所属文档尚未加载。')
+    if (!document) return loadTimeout('task_loading', '未能确认当前任务点的所属文档。', { chapter: publicChapter(state), workflowPending: hasCheckpoint })
     if (job.kind === 'quiz' || job.kind === 'discussion') {
       const kind = job.kind === 'quiz' ? '测验' : '讨论'
       const prefix = passedContent ? '已浏览无任务点的图文页，未据此增加完成数。' : ''
@@ -236,11 +251,12 @@ export function* studyFlow(args, resume) {
     }
     if (job.kind === 'video') {
       let target
-      for (let attempt = 0; attempt < 3 && !target; attempt++) {
-        if (attempt) yield* pause(400)
+      for (const delay of loadDelays.slice(0, 9)) {
+        if (delay) yield* pause(delay)
         target = yield* playbackTarget(document)
+        if (target) break
       }
-      if (!target) return stalled(state, 'media_unconfirmed', '未确认当前任务内唯一的可用播放器。')
+      if (!target) return loadTimeout('media_unconfirmed', '未等到当前任务的可用播放器。', { chapter: publicChapter(state), workflowPending: hasCheckpoint })
       let media = yield* call('media.read', target), pauses = 0
       if (!media.ended) {
         yield* checkpoint({ phase: 'media', course: state.key.split(':').slice(0,2).join(':'), chapter: state.key, job: job.id })
@@ -288,7 +304,10 @@ export function* studyFlow(args, resume) {
 export function* startCourse(args, resume) {
   if (resume?.state?.course) {
     const all = yield* documents()
-    if (courseIdentity(all[0].url)?.key !== resume.state.course) return result('workflow_mismatch', '当前页面不属于原课程，请先核对原流程。', { complete: false, workflowPending: true })
+    if (courseIdentity(all[0].url)?.key !== resume.state.course) {
+      yield* one(all[0], 'body')
+      return result('workflow_mismatch', '当前页面不属于原课程，请先核对原流程。', { complete: false, workflowPending: true })
+    }
     return yield* studyFlow(args, resume)
   }
   if (!args.open_id?.trim()) return result('stale_course', '请先从学生课表选择有效的课程 id。', { noProgress: true })

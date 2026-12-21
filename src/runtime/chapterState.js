@@ -1,4 +1,4 @@
-import { call, documents, query, nodes, one, child, clean, result, urlParts } from './host.js'
+import { call, documents, query, nodes, one, child, clean, result, urlParts, DocumentChanged, loadDelays, waitForNavigation } from './host.js'
 import { courseIdentity, parameters } from './courses.js'
 import { chapterRules, jobKinds } from './chapters.ts'
 const digits = value => /^\d+$/.test(value || '')
@@ -108,13 +108,32 @@ export function* directoryState(expectedCourse, existing) {
   return { courseKey: course.key, document, chapters, total: rows.total, truncated: rows.truncated || links.truncated || metadata.truncated || chapters.length !== rows.total,
     completed: chapters.filter(row => row.complete).length, pending: chapters.filter(row => row.pending).length, unknown: chapters.filter(row => !row.complete && !row.pending).length }
 }
-export function* readChapterState() {
-  const all = yield* documents(), rootCourse = courseIdentity(all[0].url)
+export function* waitForChapter(key, resuming = false) {
+  const course = key.split(':').slice(0, 2).join(':')
+  for (const delay of loadDelays) {
+    if (delay) yield* waitForNavigation(delay)
+    try {
+      const all = yield* documents(), root = courseIdentity(all[0].url)
+      // Resuming requires a real DOM observation, even if the old page never redirects.
+      if (resuming) { yield* one(all[0], 'body'); resuming = false }
+      if (root?.clazz && root.key !== course) return { error: 'workflow_mismatch' }
+      if (!all.some(doc => chapterIdentity(doc.url)?.key === key)) continue
+      const state = yield* readChapterState(all)
+      if (!state.error && state.key === key) return state
+      if (state.error && state.error !== 'chapter_unconfirmed') return state
+    } catch (error) {
+      if (!(error instanceof DocumentChanged)) throw error
+    }
+  }
+  return { error: 'chapter_unconfirmed' }
+}
+export function* readChapterState(existing) {
+  const all = existing || (yield* documents()), rootCourse = courseIdentity(all[0].url)
   const chapters = all.filter(document => { const identity = chapterIdentity(document.url); return identity && (!rootCourse || identity.courseId === rootCourse.courseId && (!rootCourse.clazz || identity.clazz === rootCourse.clazz)) })
   if (chapters.length !== 1) return { error: chapters.length ? 'ambiguous_chapter' : 'chapter_unavailable', all }
   const document = chapters[0], identity = chapterIdentity(document.url)
   const active = yield* nodes(document, chapterRules.sidebar.target + chapterRules.sidebar.active, 2)
-  if (active.length !== 1 || active[0].attributes.id !== 'cur' + identity.chapterId) return { error: 'chapter_unconfirmed', all }
+  if (active.length !== 1 || active[0].attributes.id !== 'cur' + identity.chapterId) return { error: 'chapter_unconfirmed', all, targetKey: identity.key }
   const row = active[0], rules = chapterRules.sidebar
   const metadata = yield* query(document, child(row, [rules.name, rules.number, rules.badge, rules.completed, rules.hiddenCount].join(',')), 12)
   if (metadata.truncated) return { error: 'ambiguous_chapter', all }

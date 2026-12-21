@@ -70,7 +70,11 @@ export function host(html, url, frameId = 'main') {
         result = {ok:true, dispatched:true, applied:args.edits.length}
       }
       else if (op === 'document.list') result = { ok: true, documents: [check()] }
-      else if (op === 'browser.wait') { io.onWait(); result = { ok: true } }
+      else if (op === 'browser.wait') { io.onWait(args.ms); result = { ok: true } }
+      else if (op === 'page.wait') {
+        if (io.onPageWait) result = io.onPageWait(args.timeoutMs)
+        else { io.onWait(args.timeoutMs); result = { ok: false, reason: 'timeout' } }
+      }
       else if (op === 'workflow.checkpoint') { io.checkpoint = plain(args.state); result = { ok: true, checkpoint_id: 'saved' } }
       else {
         assert.deepEqual(args.document, check(), 'stale document must not reach DOM actions')
