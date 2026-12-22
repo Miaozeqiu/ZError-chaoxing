@@ -26,6 +26,8 @@ async function experience(runtime) {
 }
 const options = {
   absWorkingDir: root, entryPoints: { runtime: 'src/runtime/index.js', metadata: 'zerror-runtime-metadata' }, outdir: out, bundle: true, format: 'iife', globalName: 'ZErrorSitePackage',
+  // The host reads UTF-8 JSON. Keep Chinese strings literal instead of expanding each character to a six-byte escape.
+  charset: 'utf8',
   // QuickJS 0.32 rejects yield* inside for-of iterator expressions; preserve the tested statement layout.
   loader: { '.bin': 'base64' }, target: 'es2020', write: false, minifyWhitespace: true, minifyIdentifiers: true, minifySyntax: false, legalComments: 'none',
   plugins: [{ name: 'runtime-artifact', setup(builder) {

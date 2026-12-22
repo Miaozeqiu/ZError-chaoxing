@@ -6,7 +6,7 @@ export const chapterRules = {
     hiddenCount: '.knowledgeJobCount', badge: '.catalog_points_yi', completed: '.icon_yiwanc',
   },
   sidebar: {
-    target: '#coursetree .posCatalog_select[id^="cur"]:not(.firstLayer)',
+    target: '#coursetree .posCatalog_select[id^="cur"]:is(:not(.firstLayer),.firstLayer:has(> .posCatalog_name))',
     row: '.posCatalog_select[id^="cur"]', active: '.posCatalog_active',
     name: '.posCatalog_name', number: '.posCatalog_sbar', task: '',
     hiddenCount: '.jobUnfinishCount', badge: '.orangeNew', completed: '.icon_Completed',

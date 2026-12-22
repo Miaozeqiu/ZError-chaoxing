@@ -5,6 +5,25 @@ const url = 'https://i.chaoxing.com/base', listURL = 'https://mooc1-1.chaoxing.c
 const card = (id, name, teacher) => `<li><h3 title="${name}">${name}</h3><span class="teacher">${teacher}</span><a href="https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/stu?courseid=${id}&clazzid=7">进入学习</a></li>`
 const list = cards => '<div class="tab-item current" coursetype="1">我学的课</div><ul id="courselistArea">' + cards + '</ul>'
 const fixture = html => framedHost('<iframe id="courses"></iframe>', url, [{ id: 'courses', selector: '#courses', url: listURL, html }])
+test('classic /visit/interaction binds the student link and last teacher line even when both roles share li.course', async () => {
+  const html = (type, address) => `<input type="hidden" id="courseType" value="${type}">
+    <div class="tab-item ${type ? '' : 'current'}" coursetype="0">我教的课</div>
+    <div class="tab-item ${type ? 'current' : ''}" coursetype="1">我学的课</div>
+    <div class="courselistArea"><ul id="courseList" class="course-list"><li class="course clearfix">
+    <div class="course-cover"><a href="${address}"></a></div>
+    <div class="course-info"><h3 class="inlineBlock"><a class="color1" href="${address}"><span title="测试课程" class="course-name overHidden2">测试课…</span></a></h3>
+    <p class="margint10 line2">教学班</p><p class="line2">测试教师</p></div></li></ul></div>`
+  const io = framedHost('<iframe id="courses"></iframe>', url, [{ id: 'courses', selector: '#courses', url: 'https://mooc1-1.chaoxing.com/visit/interaction',
+    html: html(0, 'https://mooc1-1.chaoxing.com/mooc-ans/coursecontroller/isNewCourse?courseid=42') }])
+  const frame = io.child('courses')
+  frame.onClick = () => { frame.window.document.body.innerHTML = html(1, 'https://mooc1-1.chaoxing.com/mooc-ans/visit/stucoursemiddle?courseid=42&clazzid=7&v=1') }
+  try {
+    const listed = await execute('catalog', {}, io)
+    assert.equal(listed.status, 'listed')
+    assert.deepEqual(listed.items.map(x => [x.title, x.teacher]), [['测试课程', '测试教师']])
+    assert.equal(io.events.filter(e => e.op === 'document.click').length, 1)
+  } finally { io.close() }
+})
 test('course names and teachers are read from the actual student iframe, and only the root navigates', async () => {
   const io = fixture(list(card(42, '数据库基础', '张老师') + card(43, '数据库基础', '李老师')))
   try {
@@ -98,6 +117,119 @@ test('switch once, wait for student cards, and use the exact returned id only', 
 })
 
 const teachingView = '<div class="tab-item current" coursetype="0">我教的课</div><button class="tab-item" coursetype="1">我学的课</button><ul id="courselistArea">' + card(99, '不应返回的课', '教师') + '</ul>'
+
+const courseType = type => '<input type="hidden" id="courseType" value="' + type + '">'
+test('a highlighted student tab is not enough while the list still belongs to the teacher', async () => {
+  const io = fixture(teachingView + courseType(0)), frame = io.child('courses')
+  let waits = 0
+  frame.onClick = () => {
+    frame.window.document.body.innerHTML = list(card(99, '教师旧数据', '教师')) + courseType(0)
+  }
+  io.onWait = () => {
+    if (++waits === 3) {
+      assert(!io.events.some(e => e.args.selector?.includes('courselistArea')))
+      frame.window.document.body.innerHTML = list(card(42, '学生新数据', '老师')) + courseType(1)
+    }
+  }
+  try {
+    const result = await execute('catalog', {}, io)
+    assert.deepEqual(result.items.map(row => row.title), ['学生新数据'])
+    assert.equal(io.events.filter(e => e.op === 'document.click').length, 1)
+  } finally { io.close() }
+})
+
+test('conflicting role markers cannot expose or open a generic teacher row with a student URL', async () => {
+  const io = fixture(list(card(42, '同名课程', '老师')) + courseType(1))
+  try {
+    const listed = await execute('catalog', {}, io)
+    assert.equal(io.events.filter(e => e.op === 'browser.wait').length, 0)
+    io.child('courses').window.document.querySelector('#courseType').value = '0'
+    const stale = await execute('start_course', {open_id: listed.items[0].id}, io)
+    assert.equal(stale.status, 'student_unconfirmed')
+    assert.equal(stale.items, undefined)
+    assert(!io.events.some(e => ['document.click','document.navigate'].includes(e.op)))
+  } finally { io.close() }
+})
+
+test('an existing course does not hide another card whose link arrives later', async () => {
+  const current = card(11, '已有课程', '张老师')
+  const io = fixture(list(current + '<li><h3>新课程</h3></li>'))
+  let waits = 0
+  io.onWait = () => {
+    if (++waits === 3) io.child('courses').window.document.body.innerHTML = list(current + card(42, '新课程', '李老师'))
+  }
+  try {
+    const result = await execute('catalog', {}, io)
+    assert.deepEqual(result.items.map(row => row.title), ['已有课程','新课程'])
+    assert.equal(waits, 3)
+    assert(!io.events.some(e => e.op === 'document.click' || e.op === 'document.navigate'))
+  } finally { io.close() }
+})
+
+test('large course lists batch details and bind a delayed link to the correct row across pages', async () => {
+  const cards = Array.from({length:80}, (_,i) => card(i + 1, '课程' + i, '老师' + i))
+  const io = fixture(list(cards.slice(0,-1).join('') + '<li><h3>课程79</h3></li>'))
+  let waits = 0
+  io.onWait = () => {
+    if (++waits === 2) io.child('courses').window.document.body.innerHTML = list(cards.join(''))
+  }
+  try {
+    const result = await execute('catalog', {offset:40}, io)
+    assert.equal(result.total, 80)
+    assert.equal(result.items.at(-1).title, '课程79')
+    assert.equal(result.items.at(-1).teacher, '老师79')
+    assert.equal(waits, 2)
+    assert(io.events.filter(e => e.op === 'document.query').length < 40)
+    assert(io.events.every(e => !e.args.selector || e.args.selector.length <= 512))
+    const opened = await execute('catalog', {open_id:result.items.at(-1).id}, io)
+    assert.equal(opened.status, 'opened')
+    assert.equal(new URL(io.window.location.href).searchParams.get('courseid'), '80')
+    assert.equal(waits, 2)
+  } finally { io.close() }
+})
+
+test('modern details beyond the observed course window do not discard the first page', async () => {
+  const io = fixture(studentView(Array.from({length:120}, (_,i) => modern(i + 1, '课程' + i)).join('')))
+  try {
+    const result = await execute('catalog', {}, io)
+    assert.equal(result.status, 'listed')
+    assert.equal(result.items.length, 40)
+    assert.equal(result.items.at(-1).title, '课程39')
+    assert.equal(result.next_offset, 40)
+    assert.match(result.message, /未读/)
+    assert(!io.events.some(e => e.op === 'browser.wait'))
+  } finally { io.close() }
+})
+
+test('only a visible, unambiguous student-list empty message establishes a zero count', async () => {
+  for (const html of [list('<li class="empty">暂无课程</li>'), studentView('<div class="no-data">您还没有加入任何课程</div>')]) {
+    const io = fixture(html)
+    try {
+      const result = await execute('catalog', {}, io)
+      assert.equal(result.status, 'listed')
+      assert.equal(result.total, 0)
+      assert.deepEqual(result.items, [])
+      assert(!result.pageLoadTimedOut)
+      assert(!io.events.some(e => e.op === 'browser.wait'))
+    } finally { io.close() }
+  }
+})
+
+test('hidden or busy empty messages and teacher placeholders do not establish an empty student list', async () => {
+  for (const html of [
+    studentView('<p hidden>暂无课程</p>'), studentView('<p>暂无课程</p><span class="loading"></span>'),
+    studentView('<div aria-busy="true"><p>暂无课程</p></div>'), studentView('<p>暂无课程</p>') + '<button class="folder">分组</button>',
+    studentView('<p>暂无课程</p>') + courseType(0),
+  ]) {
+    const io = fixture(html)
+    io.onWait = () => { io.child('courses').window.document.body.innerHTML = list(card(42, '学生课程', '张老师')) + courseType(1) }
+    try {
+      const result = await execute('catalog', {}, io)
+      assert.deepEqual(result.items.map(row => row.title), ['学生课程'])
+      assert.equal(io.events.filter(e => e.op === 'browser.wait').length, 1)
+    } finally { io.close() }
+  }
+})
 
 test('catalog defaults to student courses and reselects a tab replaced before dispatch', async () => {
   for (const reason of ['stale', 'not_found']) {

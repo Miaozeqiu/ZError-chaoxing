@@ -1,9 +1,9 @@
-import { DocumentChanged, call, child, documents, nodes, query, one, pause, clean, stableId, result, urlParts, loadDelays, loadTimeout, sameDocument, waitForNavigation } from './host.js'
+import { DocumentChanged, call, documents, nodes, query, one, pause, clean, stableId, result, urlParts, loadDelays, loadTimeout, sameDocument, waitForNavigation } from './host.js'
 export const courseRules = {
   active: '.tab-item.current, .tab-item.active, .tab-item.selected', type: '#courseType', student: '.tab-item[coursetype="1"]',
   // The li elements inside a modern card are its action menu, not courses.
-  rows: '.course-list .learnCourse, :is(#courselistArea, .courselistArea) > li, #courselistArea > ul > li, .course-list .course-item, #courselistArea .course-card',
-  details: '.course-cover > a[href], .course-info h3 a[href], .course-info .course-name, .course-info p.line2.color3',
+  rows: '.course-list .learnCourse, #courseList.course-list > li.course, :is(#courselistArea, .courselistArea) > li, #courselistArea > ul > li, .course-list .course-item, #courselistArea .course-card',
+  details: '.course-cover > a[href], .course-info h3 a[href], .course-info .course-name, .course-info p.line2.color3, .course-info > p.line2:last-of-type',
   heading: '[class*="course-name"], [class*="courseName"], .course-title, .courseTitle, h3, h4',
   teacher: '.teacher, .teacher-name, .teacherName, [class*="courseTeacher"], .course-info > p.line2:last-child',
   links: 'a[href], [data-href], [data-url], [onclick]', more: '.folder, .course-folder, [folderid], [data-folder-id], .pagination .next:not(.disabled), .load-more',
@@ -32,19 +32,36 @@ function addressFrom(node, document) {
   }
   return null
 }
-function* isStudent(document) {
-  const active = (yield* query(document, courseRules.active, 8, 0, ['coursetype'])).nodes.filter(node => node.visible)
-  if (active.length) {
-    if (active.length !== 1) return false
-    const tab = active[0], type = tab.attributes.coursetype
-    if (clean(tab.text) === '我教的课') return false
-    return type ? type === '1' : ['我学的课','已学的课'].includes(clean(tab.text))
-  }
-  const type = yield* one(document, courseRules.type)
-  return type ? (yield* call('document.compare', { document, selector: type.selector, text: '1' })).matches === true : false
+// The tab highlight can change before the underlying course list. Read both
+// role markers together. A conflict means wait, never click the active tab.
+function* studentRole(document) {
+  const page = yield* query(document, courseRules.active + ',' + courseRules.type, 8, 0, ['coursetype'])
+  const types = page.nodes.filter(node => node.attributes.id === 'courseType')
+  const active = page.nodes.filter(node => node.visible && node.attributes.id !== 'courseType')
+  if (page.truncated || types.length > 1 || active.length > 1) return null
+  const type = types[0], tab = active[0]
+  const student = type && (type.attributes.type === 'hidden' ? type.valueIsTrue :
+    (yield* call('document.compare', { document, selector: type.selector, text: '1' })).matches === true)
+  if (!tab) return student === true
+  const label = clean(tab.text), role = tab.attributes.coursetype
+  const selected = role ? role === '1' : ['我学的课','已学的课'].includes(label)
+  if ((selected && label === '我教的课') || (type && student !== selected)) return null
+  return selected
 }
 const problem = (status, message, extra = {}) => result(status, message, { noProgress: true, ...extra })
 const studentUnavailable = () => problem('student_unconfirmed', '无法确认学生课表，未返回任何课程。请报告课表暂不可用，不要自行切换页面。')
+const emptyText = /^(?:暂无(?:学习|已学)?课程|(?:您|你)?(?:暂时|还)?没有(?:加入|学习)?(?:任何)?课程)[！!。]?$/
+function* confirmedEmpty(document) {
+  // Empty containers and hidden templates are common while the list loads.
+  // Require an explicit empty message in the course area and no other visible
+  // content, busy marker, folder or pagination control.
+  const area = ':is(#courselistArea,.courselistArea,#stuNormalCourseListDiv,.course-list)'
+  const markers = yield* query(document, area + ':not(:has(*)), ' + area + ' :not(:has(*)), ' +
+    '.loading, [aria-busy="true"], .teachCourse, ' + courseRules.more, 40, 0, ['aria-busy'])
+  const visible = markers.nodes.filter(node => node.visible)
+  return !markers.truncated && visible.length === 1 && visible[0].attributes['aria-busy'] !== 'true' &&
+    !/loading|teachCourse|folder/i.test(visible[0].attributes.class) && emptyText.test(clean(visible[0].text))
+}
 
 // Re-select only when the host can prove the old click was never dispatched.
 function* selectTab(document, node) {
@@ -66,9 +83,10 @@ function* studentPage(args) {
       const document = pages[0] || root
       // In the personal space, the course tabs live inside the course frame.
       const shellOnly = !pages.length && /^https:\/\/i(?:\.mooc)?\.chaoxing\.com\//.test(root.url)
-      if (!shellOnly && (yield* isStudent(document))) return { root, document }
+      const role = !shellOnly && (yield* studentRole(document))
+      if (role) return { root, document }
       if (args.read_only) return { error: problem('student_unconfirmed', '当前视图未显示学生课表。如允许打开课表，请调用 catalog({"kind":"courses"})，工具会自动定位，无需自行点击。') }
-      if (attempt < checkAfter) continue
+      if (role === null || attempt < checkAfter) continue
 
       const tab = shellOnly ? undefined : yield* one(document, courseRules.student, true)
       if (tab && !tab.disabled && !sameDocument(document, switched)) {
@@ -106,10 +124,40 @@ export function* courseCatalog(args) {
   }
   return loadTimeout('student_unconfirmed', '课表文档持续变化，未确认学生课程。')
 }
+// Fetch card details in pages rather than issuing several native calls per
+// course on every probe. Bind each descendant to the exact host DOM path.
+const linkAttrs = ['data-href','data-url','onclick']
+// /visit/interaction still serves the classic card to some accounts. Both
+// roles share li.course, so the active role and student URL are mandatory.
+const structuredCard = row => /(?:^|\s)(?:learnCourse|course)(?:\s|$)/.test(row.attributes.class)
+function* cardDetails(document, rows) {
+  const modern = rows.filter(structuredCard)
+  const legacy = rows.filter(row => !structuredCard(row))
+  const prefix = ':is(' + courseRules.rows + ')'
+  const selectors = {}
+  if (modern.length) selectors.details = prefix + ':is(.learnCourse,.course) :is(' + courseRules.details + ')'
+  if (legacy.length) for (const key of ['heading','teacher','links']) selectors[key] = prefix + ':not(.teachCourse,.learnCourse,.course) :is(' + courseRules[key] + ')'
+  const groups = {}
+  for (const [key, selector] of Object.entries(selectors)) {
+    const descendants = []
+    const last = (key === 'details' ? modern : legacy).at(-1).selector + ' > '
+    for (;;) {
+      const page = yield* query(document, selector, 40, descendants.length, key === 'links' ? linkAttrs : undefined)
+      descendants.push(...page.nodes)
+      if (!page.truncated) break
+      // A long list can extend past our 80-row window. Finish the last
+      // visible row before stopping, even when its links span two pages.
+      if (!descendants.at(-1)?.selector.startsWith(last) && descendants.some(node => node.selector.startsWith(last))) break
+      if (!page.nodes.length || descendants.length >= 400) return null
+    }
+    groups[key] = row => descendants.filter(node => node.selector.startsWith(row.selector + ' > '))
+  }
+  return groups
+}
 function* readCourses(args, view) {
   const { root } = view
   let { document } = view
-  for (const delay of loadDelays) {
+  for (const [attempt, delay] of loadDelays.entries()) {
     if (delay) {
       yield* pause(delay)
       const all = yield* documents()
@@ -118,47 +166,55 @@ function* readCourses(args, view) {
       // The personal space may replace the iframe itself, including its id
       // or URL. Re-discover the student view instead of polling a dead frame.
       if (!frame) throw new DocumentChanged()
-      if (!(yield* isStudent(frame))) {
+      if (!(yield* studentRole(frame))) {
         if (!sameDocument(document, frame)) throw new DocumentChanged()
         continue
       }
       document = frame
     }
-    const found = [], seen = new Set(); let offset = 0, processed = 0, truncated = false, unread = false
-    while (offset >= 0 && processed < 80) {
-      const page = yield* query(document, courseRules.rows, 40, offset, ['data-href','data-url','onclick'])
-      processed += page.nodes.length
-      for (const row of page.nodes) {
-        if (!row.visible || /\bteachCourse\b/.test(row.attributes.class)) continue
-        let heading, teacher, links
-        if (/\blearnCourse\b/.test(row.attributes.class)) {
-          const details = yield* query(document, child(row, courseRules.details), 12)
-          if (details.truncated) { unread = true; continue }
-          heading = details.nodes.filter(n => /\bcourse-name\b/.test(n.attributes.class))
-          teacher = details.nodes.filter(n => n.tag === 'p')
-          links = details.nodes.filter(n => n.tag === 'a')
-        } else {
-          heading = yield* nodes(document, child(row, courseRules.heading), 2)
-          teacher = yield* nodes(document, child(row, courseRules.teacher), 2)
-          links = (yield* query(document, child(row, courseRules.links), 8, 0, ['data-href','data-url','onclick'])).nodes
-        }
-        const targets = [addressFrom(row, document), ...links.map(link => addressFrom(link, document))].filter(Boolean)
-        const identities = [...new Map(targets.map(target => [target.key, target])).values()]
-        if (identities.length !== 1) { unread = true; continue }
-        const target = identities[0], title = clean(heading[0]?.attributes.title || heading[0]?.text || row.attributes.title || '')
-        if (!title || title.length > 180 || heading[0]?.textTruncated) { unread = true; continue }
-        if (seen.has(target.key)) continue
-        seen.add(target.key)
-        found.push({ id: stableId([document, row.selector, title, teacher[0]?.text, target]), title,
-          teacher: clean(teacher[0]?.text).slice(0, 100), kind: 'courses', status: '', url: '', target })
-      }
+    const found = [], seen = new Set(), rows = []
+    let truncated = false, unread = false, incomplete = false
+    for (let offset = 0; offset < 80; offset += 40) {
+      const page = yield* query(document, courseRules.rows, 40, offset, linkAttrs)
+      rows.push(...page.nodes.filter(row => row.visible && row.selector && !/\bteachCourse\b/.test(row.attributes.class)))
       truncated = page.truncated
-      offset = page.truncated ? offset + page.nodes.length : -1
+      if (!truncated) break
     }
+    const groups = yield* cardDetails(document, rows)
+    if (!groups) return studentUnavailable()
+    for (const row of rows) {
+      let heading, teacher, links
+      if (structuredCard(row)) {
+        const details = groups.details(row)
+        heading = details.filter(n => /\bcourse-name\b/.test(n.attributes.class))
+        teacher = details.filter(n => n.tag === 'p')
+        links = details.filter(n => n.tag === 'a')
+      } else {
+        heading = groups.heading(row)
+        teacher = groups.teacher(row)
+        links = groups.links(row)
+      }
+      const targets = [addressFrom(row, document), ...links.map(link => addressFrom(link, document))].filter(Boolean)
+      const identities = [...new Map(targets.map(target => [target.key, target])).values()]
+      if (!identities.length && !links.length && emptyText.test(clean(row.text))) continue
+      if (identities.length !== 1) { unread = true; incomplete ||= !identities.length; continue }
+      const target = identities[0], title = clean(heading[0]?.attributes.title || heading[0]?.text || row.attributes.title || '')
+      if (!title || title.length > 180 || heading[0]?.textTruncated) { unread = true; incomplete ||= !title; continue }
+      if (seen.has(target.key)) continue
+      seen.add(target.key)
+      found.push({ id: stableId([document, row.selector, title, teacher[0]?.text, target]), title,
+        teacher: clean(teacher[0]?.text).slice(0, 100), kind: 'courses', status: '', url: '', target })
+    }
+    const empty = !found.length && !unread && !truncated && (yield* confirmedEmpty(document))
     // Recheck after async page updates, before returning names or navigating.
-    if (!(yield* isStudent(document))) return studentUnavailable()
+    if (!(yield* studentRole(document))) continue
+    if (empty) return args.open_id ? problem('stale_course', '学生课表为空，未打开课程。') :
+      result('listed', '「我学的课」明确显示暂无课程。', { items: [], total: 0, next_offset: -1 })
+    // A rendered card may still be missing its link or title. Wait up to
+    // 20 seconds for partial results without slowing down a complete list.
+    if (incomplete && attempt < 8) continue
     if (!found.length) continue
-    truncated ||= offset >= 0 || unread
+    truncated ||= unread
     if (!args.open_id) truncated ||= (yield* nodes(document, courseRules.more)).some(node => node.visible && !node.disabled)
     const publicItems = found.map(({ target, ...item }) => item)
     // A name is only a search hint for the agent. A navigation requires the

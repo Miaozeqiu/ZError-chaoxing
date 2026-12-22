@@ -105,6 +105,7 @@ export function* autoAnswer(args) {
     if (state === 'stale' || state === 'unconfirmed') return result(state, '题目或音频已变化，或实填结果未确认，已停止后续填写。请先核对页面。', { items })
   }
   const notes = questions.map(q => issues.has(q.id) ? '第' + q.number + '题 ' + issues.get(q.id) : '').filter(Boolean)
+  if (questions.some((q, index) => q.visual && items[index]?.status === 'needs_review')) notes.push('有题目需用页面截图核对，未按不确定的文字作答。')
   return result('answers_reviewed', 'verified 表示填写后回读一致。未暂存或提交。' + notes.join('，'), {
     assignment_id: paper.assignmentId, title: paper.title, total: Math.max(paper.total, paper.declared), next_offset: batch.next_offset, items,
   })

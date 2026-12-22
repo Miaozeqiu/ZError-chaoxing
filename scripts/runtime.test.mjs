@@ -40,6 +40,7 @@ test('already logged in returns immediately without requesting credentials', asy
   const io = host(loggedHtml, space)
   try {
     assert.equal((await execute('login', {}, io)).loggedIn, true)
+    assert.deepEqual(io.events.map(e => e.op), ['document.list', 'document.query'])
     assert(!io.events.some(event => event.op.startsWith('credentials.')))
   } finally { io.close() }
 })
@@ -61,6 +62,7 @@ test('personal space with a signed iframe URL confirms login on the first observ
   try {
     assert.equal((await execute('login', {}, io)).loggedIn, true)
     assert.equal(io.events.filter(e => e.op === 'browser.wait').length, 1)
+    assert.equal(io.events.filter(e => e.op === 'document.query').length, 3)
     assert.equal((await execute('login', {}, io)).loggedIn, true)
     assert.equal(io.events.filter(e => e.op === 'credentials.request').length, 1)
     assert.equal(io.events.filter(e => e.op === 'document.click').length, 1)
@@ -89,7 +91,128 @@ test('an ambiguous post-submit page has bounded polling and no replay', async ()
   const io = host(loginHtml, loginUrl)
   try {
     assert.equal((await execute('login', {}, io)).status, 'pending')
-    assert.equal(io.events.filter(e => e.op === 'browser.wait').length, 5)
+    const waits = io.events.filter(e => e.op === 'browser.wait')
+    assert(waits.length <= 10)
+    assert(waits.reduce((ms, e) => ms + e.args.ms, 0) <= 30000)
+    assert.equal(io.events.filter(e => e.op === 'document.query').length, waits.length + 2)
+    assert.equal(io.events.filter(e => e.op === 'document.click').length, 1)
+    assert.equal(io.events.filter(e => e.op === 'credentials.request').length, 1)
+  } finally { io.close() }
+})
+test('a late personal-space menu after SSO confirms login without a course iframe or resubmission', async () => {
+  const io = host(loginHtml, loginUrl)
+  let elapsed = 0
+  io.onClick = () => io.window.document.body.insertAdjacentHTML('beforeend', '<div id="loginTip">正在登录，请稍候</div>')
+  io.onWait = ms => {
+    elapsed += ms
+    if (elapsed >= 16000) io.window.document.body.insertAdjacentHTML('beforeend', loggedHtml)
+    else if (elapsed >= 9000) io.navigate(space + 'base?ws=1', '<iframe id="frame_content" src="https://i.chaoxing.com/notice"></iframe>')
+    else if (elapsed >= 6000) io.navigate('https://passport2.chaoxing.com/sso', '')
+  }
+  try {
+    assert.equal((await execute('login', {}, io)).status, 'logged_in')
+    assert.equal(io.events.filter(e => e.op === 'document.click').length, 1)
+    assert.equal(io.events.filter(e => e.op === 'credentials.request').length, 1)
+    assert.equal(io.events.filter(e => e.op === 'document.navigate').length, 0)
+    assert(io.events.slice(io.events.findIndex(e => e.op === 'document.click') + 1).every(e => ['document.list', 'document.query', 'browser.wait'].includes(e.op)))
+  } finally { io.close() }
+})
+test('a recheck on a changing personal space remains read-only, even when sent back to sign-in', async () => {
+  for (const success of [true, false]) {
+    const io = host('', space + 'base?ws=1')
+    const base = io.execute.bind(io)
+    let replaced = false
+    io.execute = async (op, args) => {
+      if (op === 'document.query' && !replaced) {
+        replaced = true
+        io.navigate(success ? space + 'base?ws=2' : loginUrl, success ? loggedHtml : loginHtml)
+        return { ok: false, reason: 'document_changed' }
+      }
+      return base(op, args)
+    }
+    try {
+      const outcome = await execute('login', {}, io)
+      assert.equal(outcome.status, success ? 'logged_in' : 'pending')
+      assert(io.events.every(e => ['document.list', 'document.query', 'browser.wait'].includes(e.op)))
+    } finally { io.close() }
+  }
+})
+test('replacement, cleared fields or a challenge after secure fill never submit the obsolete form', async () => {
+  for (const [change, status] of [['replace', 'stale'], ['clear', 'stale'], ['captcha', 'verification_required'], ['redirect', 'logged_in']]) {
+    const io = host(loginHtml, loginUrl)
+    const base = io.execute.bind(io)
+    io.execute = async (op, args) => {
+      const receipt = await base(op, args)
+      if (op === 'credentials.fill' && args.field === 'password') {
+        if (change === 'replace') io.reload()
+        if (change === 'clear') io.window.document.querySelector('#pwd').value = ''
+        if (change === 'captcha') io.window.document.querySelector('#needVcode').value = '1'
+        if (change === 'redirect') io.navigate(space + 'base?ws=1', '')
+      }
+      return receipt
+    }
+    io.onWait = () => { io.window.document.body.innerHTML = loggedHtml }
+    try {
+      assert.equal((await execute('login', {}, io)).status, status)
+      assert(!io.events.some(e => e.op === 'document.click' || e.op === 'document.navigate'))
+      assert.equal(io.events.filter(e => e.op === 'credentials.request').length, 1)
+    } finally { io.close() }
+  }
+})
+test('an uncertain click receipt or navigation during observation never replays the login', async () => {
+  for (const replaceAt of ['document.click', 'document.query', 'document.list']) {
+    const io = host(loginHtml, loginUrl)
+    const base = io.execute.bind(io)
+    let submitted = false, replaced = false
+    io.onClick = () => { submitted = true }
+    io.execute = async (op, args) => {
+      const receipt = await base(op, args)
+      if (submitted && !replaced && op === replaceAt) {
+        replaced = true
+        io.navigate(space + 'base?ws=1', loggedHtml)
+        if (op === 'document.list') return { ok: true, documents: [] }
+        return { ok: false, reason: 'document_changed' }
+      }
+      return receipt
+    }
+    try {
+      assert.equal((await execute('login', {}, io)).status, 'logged_in')
+      assert.equal(io.events.filter(e => e.op === 'document.click').length, 1)
+      assert.equal(io.events.filter(e => e.op === 'credentials.request').length, 1)
+    } finally { io.close() }
+  }
+})
+test('login failures, verification and required password changes take precedence over markers', async () => {
+  for (const [url, body, status] of [
+    [loginUrl, '<div id="loginTip">登录失败，请稍后重试</div>', 'login_rejected'],
+    [loginUrl, '<div id="pwdMsg">请先完成安全验证</div>', 'verification_required'],
+    [loginUrl, loginHtml.replace('value="0"', 'value="1"'), 'verification_required'],
+    [space + 'base?ws=1', loggedHtml + '<div class="geetest_panel"></div>', 'verification_required'],
+    [space + 'base?ws=1', loggedHtml + '<input id="newPwd" type="password">', 'password_reset'],
+    ['https://passport2.chaoxing.com/account/resetPassword', loggedHtml, 'password_reset'],
+  ]) {
+    for (const afterClick of [false, true]) {
+      const io = host(afterClick ? loginHtml : body, afterClick ? loginUrl : url)
+      io.onClick = () => io.navigate(url, body)
+      try {
+        const result = await execute('login', {}, io)
+        assert.equal(result.status, status)
+        assert.equal(result.loggedIn, false)
+        assert.equal(io.events.filter(e => e.op === 'document.click').length, Number(afterClick))
+        assert.equal(io.events.filter(e => e.op === 'credentials.request').length, Number(afterClick))
+        assert(!io.events.some(e => e.op === 'document.navigate'))
+      } finally { io.close() }
+    }
+  }
+})
+test('rejected credentials request secure replacement once without a second submit', async () => {
+  const io = host(loginHtml, loginUrl)
+  io.onClick = () => io.window.document.body.insertAdjacentHTML('beforeend', '<div id="pwdMsg">账号或密码错误</div>')
+  try {
+    const result = await execute('login', {}, io)
+    assert.equal(result.status, 'credentials_replaced')
+    assert.equal(result.loggedIn, false)
+    assert.equal(io.events.filter(e => e.op === 'credentials.request' && e.args.replaceRejected).length, 1)
     assert.equal(io.events.filter(e => e.op === 'document.click').length, 1)
   } finally { io.close() }
 })

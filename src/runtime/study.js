@@ -62,15 +62,33 @@ export function* readDocument(args) {
 function report(state, status, message, extra = {}) {
   return result(status, message, { complete: Boolean(state.complete), chapter: publicChapter(state), ...extra })
 }
-export function* openDirectory(expected) {
-  let requested = false
+function inRange(rows, scope) {
+  return scope ? rows.filter(row => { const number = Number(row.number); return Number.isInteger(number) && number >= scope.start && number <= scope.end }) : rows
+}
+export function* openDirectory(expected, study) {
+  let requested = false, previous
   for (const delay of loadDelays.slice(0, 10)) {
-    if (delay) yield* pause(delay)
+    const prior = previous
+    previous = undefined
+    if (delay) yield* pause(prior ? 200 : delay)
     try {
       const all = yield* documents(), root = courseIdentity(all[0].url)
       if (root?.clazz && root.key !== expected) return { error: 'workflow_mismatch' }
       const directory = yield* directoryState(expected, all)
-      if (!directory.error && directory.chapters.length) return directory
+      if (directory.error === 'directory_loading') continue
+      if (directory.empty) {
+        previous = stableId([directory.document, 'empty'])
+        if (previous === prior) return directory
+        continue
+      }
+      if (!directory.error && directory.chapters.length) {
+        // Act on pending work immediately. Only a completion claim needs a second, stable snapshot.
+        if (directory.sidebar || directory.truncated || (!directory.noTasks && !directory.inconsistent &&
+          (!study || !inRange(directory.chapters, study.chapter_range).every(row => row.complete)))) return directory
+        previous = stableId([directory.document, directory.noTasks, directory.inconsistent, directory.chapters.map(row => [row.key, row.number, row.remaining])])
+        if (previous === prior) return directory
+        continue
+      }
       if (directory.error && directory.error !== 'directory_unavailable') return directory
       if (!requested && directory.error) {
         const entries = []
@@ -92,19 +110,26 @@ export function* openDirectory(expected) {
   return { error: 'directory_unavailable', timedOut: true }
 }
 function* advanceCourse(state, args) {
-  const directory = yield* openDirectory(state.key?.split(':').slice(0, 2).join(':') || state.courseKey)
+  const directory = yield* openDirectory(state.key?.split(':').slice(0, 2).join(':') || state.courseKey, args)
   if (directory.timedOut) return loadTimeout(directory.error, '未等到目标课程的章节目录。', { workflowPending: Boolean(args.open_id) })
+  if (directory.empty) return result('directory_empty', '目标课程明确显示「暂无章节内容」，没有可进入的章节。', { complete: false, noProgress: true, total: 0 })
   if (directory.error) return report(state, directory.error, '未确认完整学生章节目录，停止自动跳转。', { complete: false, noProgress: true })
-  const rows = directory.chapters, scope = args.chapter_range
-  const eligible = scope ? rows.filter(row => { const number = Number(row.number); return Number.isInteger(number) && number >= scope.start && number <= scope.end }) : rows
+  const scope = args.chapter_range, eligible = inRange(directory.chapters, scope)
   if (scope && (!eligible.length || !eligible.some(row => Number(row.number) === scope.start) || !eligible.some(row => Number(row.number) === scope.end))) return report(state, 'range_unconfirmed', '尚未确认请求范围中的全部章节。', { complete: false })
   const currentIndex = eligible.findIndex(row => row.key === state.key)
   const next = eligible.slice(currentIndex + 1).find(row => row.pending)
     || eligible.slice(0, Math.max(0, currentIndex)).find(row => row.pending)
   if (!next && directory.sidebar) return report(state, 'directory_unconfirmed',
     '当前侧栏没有更多可确认的待办。请从课程总目录复核，不能据此判定全课完成。', { complete: false, noProgress: true })
-  if (!next) return report(state, !directory.truncated && eligible.length && eligible.every(row => row.complete) ? 'course_complete' : 'directory_unconfirmed',
-    '已按目录重新核对任务计数；未知条目或未读目录不视为完成。', { complete: !directory.truncated && eligible.length > 0 && eligible.every(row => row.complete) })
+  if (!next) {
+    if (directory.inconsistent) return report(state, 'directory_unconfirmed',
+      '课程总进度与章节计数不一致，尚不能确认全部完成。', { complete: false, noProgress: true })
+    if (directory.noTasks && !directory.truncated) return result('no_tasks',
+      '课程目录显示 0/0 个任务点。章节可阅读，没有可执行的计分任务，未确认学习完成。', { complete: false, noProgress: true, total: eligible.length })
+    const complete = !directory.truncated && eligible.length > 0 && eligible.every(row => row.complete)
+    return report(state, complete ? 'course_complete' : 'directory_unconfirmed',
+      '已按目录重新核对任务计数；未知条目或未读目录不视为完成。', { complete })
+  }
   if (!next.node?.visible || next.node.disabled) return report(state, 'chapter_unavailable', '待完成章节没有唯一可用的打开控件。', { complete: false })
   yield* checkpoint({ phase: 'opening_chapter', course: directory.courseKey, chapter: next.key })
   yield* click(next.document, next.node)
@@ -220,7 +245,10 @@ export function* studyFlow(args, resume) {
       if (!ready) return stalled(state, 'chapter_loading', '未能确认当前页签的内容或任务归属。')
       state = ready
     }
-    if (state.complete) {
+    const article = state.contentOnly && state.tabs.length <= 1 && !state.pending
+    if (article && args.current_only) return report(state, 'no_tasks',
+      '本节只有图文，没有可执行的任务点，未确认学习完成。', { complete: false, noProgress: true })
+    if (state.complete || article) {
       if (args.current_only) return report(state, 'chapter_complete', '已观察到当前章节任务计数为零或明确完成标记。')
       const advanced = yield* advanceCourse(state, args)
       if (!advanced.targetKey) return advanced

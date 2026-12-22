@@ -156,7 +156,7 @@ test('a dispatched tab click that did not change the active card is never repeat
 })
 
 test('the course tree on studentstudy lists chapters and advances past completed rows by id', async () => {
-  const io = fixture({ count:0 })
+  const io = fixture({ count:0, jobs:jobs.replace('ans-job-icon', 'ans-job-icon ans-job-icon-finish') })
   const add = (id, number, complete) => '<button class="posCatalog_select" id="cur' + id + '"><span class="posCatalog_name">同名课文</span><span class="posCatalog_sbar">' + number + '</span>' +
     (complete ? '<i class="icon_Completed"></i>' : '<span class="orangeNew">1</span>') + '</button>'
   const tree = io.window.document.querySelector('#coursetree')
@@ -182,7 +182,7 @@ test('the course tree on studentstudy lists chapters and advances past completed
 })
 
 function pendingNavigation() {
-  const io = fixture({count: 0})
+  const io = fixture({count: 0, jobs:jobs.replace('ans-job-icon', 'ans-job-icon ans-job-icon-finish')})
   io.window.document.querySelector('#coursetree').insertAdjacentHTML('beforeend',
     '<button class="posCatalog_select" id="cur102"><span class="posCatalog_name">下一节</span><span class="posCatalog_sbar">2.4</span><span class="orangeNew">1</span></button>')
   return io
@@ -276,9 +276,131 @@ test('ambiguous or unrelated course trees never cause a navigation', async () =>
   } finally { io.close() }
 })
 
+const directoryURL = 'https://mooc1.chaoxing.com/mycourse/studentcourse?courseid=42&clazzid=7'
+const row = (id, count) => `<div class="chapter_item" id="cur${id}"><div class="catalog_title" role="link"><span class="catalog_name">第${id}节</span><input class="knowledgeJobCount" type="hidden" value="${count}"></div></div>`
+
+test('a rated directory, a task-free directory and contradictory totals are distinct', async () => {
+  for (const [total, status, item] of [['0/0','no_tasks','no_tasks'], ['0/1','directory_unconfirmed','unknown'], ['1/1','course_complete','complete']]) {
+    const io = framedHost('<div class="chapter_head clearfix"><h2 class="xs_head_name">已完成任务点： <span>' +
+      total[0] + '</span> / ' + total[2] + '</h2></div>' + row(101, 0), directoryURL, [])
+    try {
+      const list = await execute('catalog', {kind:'chapters'}, io)
+      assert.equal(list.items[0].status, item)
+      const result = await execute('study', {}, io)
+      assert.equal(result.status, status)
+      assert.equal(result.complete, status === 'course_complete')
+      assert(!io.events.some(e => e.op === 'document.click'))
+    } finally { io.close() }
+  }
+})
+
+test('a single text-only leaf is readable without claiming a completed task or entering another section', async () => {
+  const tree = markup(0).replace('posCatalog_select posCatalog_active','posCatalog_select firstLayer posCatalog_active')
+    .replace('<li cardid="1" id="dct1">测验</li>', '')
+  const io = framedHost(tree, chapterURL(101), [{id:'cards',selector:'#iframe',url:cardsURL(),html:article}])
+  try {
+    const state = await execute('chapter_state', {}, io)
+    assert.equal(state.chapter.content_only, true)
+    assert.equal(state.complete, false)
+    const result = await execute('study', { current_only:true }, io)
+    assert.equal(result.status, 'no_tasks')
+    assert.equal(result.complete, false)
+    assert(!io.events.some(e => e.op === 'document.click'))
+  } finally { io.close() }
+})
+
+test('an explicit empty student directory returns quickly and is never course completion', async () => {
+  for (const tool of ['catalog','study']) {
+    const io = framedHost('<span>已完成任务点: 0/0</span><div class="nodata"><p>暂无章节内容</p></div>', directoryURL, [])
+    try {
+      const res = await execute(tool, tool === 'catalog' ? {kind:'chapters'} : {}, io)
+      assert.equal(res.status, tool === 'catalog' ? 'listed' : 'directory_empty')
+      assert.equal(res.total, 0)
+      assert.equal(res.complete, false)
+      assert.equal(io.events.filter(e => e.op === 'browser.wait').length, 1)
+      assert.ok(!io.events.some(e => e.op === 'document.click'))
+    } finally { io.close() }
+  }
+})
+test('a placeholder, a hidden notice or a short-lived empty directory never hides a late chapter', async () => {
+  for (const mark of ['<span>已完成任务点: 0/0</span>', '<div class="nodata" hidden><p>暂无章节内容</p></div>', '<div class="nodata"><p>暂无章节内容</p></div>']) {
+    const io = framedHost(mark, directoryURL, [])
+    io.onWait = () => { io.window.document.body.innerHTML = row(101, 1) }
+    try {
+      const res = await execute('catalog', {kind:'chapters'}, io)
+      assert.equal(res.total, 1)
+      assert.equal(res.items[0].status, 'pending')
+    } finally { io.close() }
+  }
+})
+
+test('a partial directory cannot declare completion while delayed work is loading', async () => {
+  for (const busy of [true, false]) {
+    const io = framedHost(`<section aria-busy="${busy}">${row(101, 0)}</section>`, directoryURL, [])
+    let waits = 0
+    io.onWait = () => {
+      const section = io.window.document.querySelector('section')
+      if (++waits === 1) section.insertAdjacentHTML('beforeend', row(102, 0))
+      if (waits === (busy ? 4 : 2)) {
+        section.setAttribute('aria-busy', 'false')
+        section.insertAdjacentHTML('beforeend', row(103, 1))
+      }
+    }
+    io.onClick = node => {
+      assert.equal(node.parentElement.id, 'cur103')
+      io.navigate(chapterURL(103), markup(0).replaceAll('cur101', 'cur103'))
+    }
+    try {
+      const result = await execute('study', {}, io)
+      assert.equal(result.status, 'directory_unconfirmed')
+      assert.equal(result.complete, false)
+      assert.equal(io.checkpoint.chapter, '42:7:103')
+      assert.equal(io.events.filter(event => event.op === 'document.click').length, 1)
+    } finally { io.close() }
+  }
+})
+
+test('a persistently busy directory times out without replaying navigation or claiming completion', async () => {
+  const io = framedHost('<div class="chapter_loading">加载中</div>' + row(101, 0), directoryURL, [])
+  try {
+    const result = await execute('study', {}, io)
+    assert.equal(result.pageLoadTimedOut, true)
+    assert.equal(result.complete, false)
+    assert.equal(result.noProgress, true)
+    assert(!io.events.some(event => event.op === 'document.click'))
+  } finally { io.close() }
+})
+
+test('a delayed directory needs two snapshots from the same document without repeating the full backoff', async () => {
+  const io = framedHost('<div class="catalog_loading">加载中</div>' + row(101, 0), directoryURL, [])
+  const delays = []
+  io.onWait = ms => {
+    delays.push(ms)
+    if (delays.length === 4) io.window.document.querySelector('.catalog_loading').remove()
+    if (delays.length === 5) io.reload()
+  }
+  try {
+    const result = await execute('study', {}, io)
+    assert.equal(result.status, 'course_complete')
+    assert.equal(result.complete, true)
+    assert.deepEqual(delays, [200, 400, 800, 1500, 200, 200])
+  } finally { io.close() }
+})
+
+test('a stable completed directory needs one short confirmation and pending work opens immediately', async () => {
+  for (const count of [0, 1]) {
+    const io = framedHost('<div class="chapter_loading" hidden></div>' + row(101, count), directoryURL, [])
+    io.onClick = () => io.navigate(chapterURL(101), markup(0))
+    try {
+      const result = await execute('study', {}, io)
+      assert.equal(result.status, count ? 'directory_unconfirmed' : 'course_complete')
+      assert.equal(result.complete, !count)
+      assert.deepEqual(io.events.filter(event => event.op === 'browser.wait').map(event => event.args.ms), count ? [] : [200])
+    } finally { io.close() }
+  }
+})
+
 test('completion continues to the next verified directory chapter in the same invocation', async () => {
-  const directoryURL = 'https://mooc1.chaoxing.com/mycourse/studentcourse?courseid=42&clazzid=7'
-  const row = (id, count) => `<div class="chapter_item" id="cur${id}"><div class="catalog_title" role="link"><span class="catalog_name">第${id}节</span><input class="knowledgeJobCount" type="hidden" value="${count}"></div></div>`
   const io = framedHost(markup(0) + '<iframe id="directory"></iframe>', chapterURL(101), [
     { id:'directory', selector:'#directory', url:directoryURL, html:row(101,0)+row(102,1) },
     { id:'cards', selector:'#iframe', url:cardsURL(102), html:jobs },

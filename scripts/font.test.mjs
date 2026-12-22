@@ -41,5 +41,17 @@ test('compiled question reading decodes a verified glyph, rereads it before fill
     assert.equal((await execute('answer_questions', { answers: [{ question_id: first.questions[0].id, choices: ['A'] }] }, io)).items[0].status, 'verified')
     io.onGlyphs = () => ({ ok: false, reason: 'font_unavailable' })
     assert.equal((await execute('read_questions', {}, io)).questions[0].supported, false)
+    io.window.document.body.innerHTML = '<div class="questionLi"><div class="Zy_TItle">1 <div class="font-cxsecret" style="font-family:font-cxsecret">甲</div></div>' +
+      '<input type="hidden" id="answertype1" value="0"><button class="answerBg">A. 原文</button><button class="answerBg font-cxsecret" style="font-family:font-cxsecret">B. 乙</button></div>'
+    io.onGlyphs = args => args.characters === '甲'
+      ? { ok:true, webFont:true, glyphs:[{ character:'甲', covered:true, empty:false, coarse, fine }] }
+      : { ok:false, reason:'font_unavailable' }
+    const guarded = (await execute('read_questions', {}, io)).questions[0]
+    assert.equal(guarded.stem, '学')
+    assert.equal(guarded.visual, true)
+    assert.equal(guarded.supported, false)
+    assert.match(guarded.options[1].text, /核对原图/)
+    assert.equal((await execute('auto_answer', {}, io)).items[0].status, 'needs_review')
+    assert.equal(io.window.document.querySelectorAll('.checked').length, 0)
   } finally { io.close() }
 })

@@ -41,7 +41,7 @@ export function matchGlyph(table, glyph) {
   }
   // Two identical candidate glyphs have zero confidence, even when both are a perfect match.
   const margin = second === 0 ? 0 : Number.isFinite(second) ? 1 - best / second : 1
-  return selected >= 0 && best <= fineLength * 8 * 0.25 && margin >= 0.3 ? { text: String.fromCodePoint(table.view.getUint32(20 + selected * 4, true)), margin } : null
+  return selected >= 0 && best <= fineLength * 8 * 0.12 && margin >= 0.5 ? { text: String.fromCodePoint(table.view.getUint32(20 + selected * 4, true)), margin } : null
 }
 export function* decodeText(document, node, text) {
   if (!node || !/font-cxsecret/.test(node.fontFamily || '') && !/font-cxsecret/.test(node.attributes?.class || '')) return { text, decoded: false }

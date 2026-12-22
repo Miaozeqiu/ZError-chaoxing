@@ -9,7 +9,16 @@ export function* readQuestion(document, row, paper) {
   const heading = yield* nodes(document, child(row, rules.heading), 2)
   const stemNodes = rules.stem ? yield* nodes(document, child(row, rules.stem), 2) : []
   const stemSource = (stemNodes[0]?.text || heading[0]?.text || '').trim()
-  const stemDecoded = yield* decodeText(document, stemNodes[0] || heading[0], stemSource)
+  const headingNode = stemNodes[0] || heading[0]
+  // Classic quizzes put only the visible question inside a styled child.
+  // The parent also contains an ordinary question number, in a different font.
+  const styled = headingNode && !/font-cxsecret/.test(headingNode.fontFamily || headingNode.attributes?.class || '')
+    ? yield* nodes(document, child(headingNode, '.font-cxsecret'), 2) : []
+  const nested = styled.length === 1 && styled[0].visible && normalize(styled[0].text)
+  const stemDecoded = nested && normalize(stemSource).endsWith(nested) &&
+    /^\s*(?:\d+\s*[.、．]?)?\s*$/.test(normalize(stemSource).slice(0, -nested.length))
+    ? yield* decodeText(document, styled[0], styled[0].text)
+    : styled.length ? { text: stemSource, unavailable: true } : yield* decodeText(document, headingNode, stemSource)
   let fontUncertain = Boolean(stemDecoded.unavailable), stem = stemDecoded.text
   if (!stemNodes.length) stem = stem.replace(/^\d+\s*[.、．]\s*/, '').replace(/^[（(](?:单选题|多选题|判断题|填空题)[）)]\s*/, '')
   let stemTooLong = stem.length > 2000
@@ -64,7 +73,7 @@ export function* readQuestion(document, row, paper) {
     const key = group < 0 ? label : (group + 1) + label
     const content = normalize(decoded.text)
     options.push({ key, text: (body[0]?.text ? content : content.replace(new RegExp('^' + label + '[.、．]\\s*'), '')).slice(0, 400),
-      selected: selected(node) || own.some(selected), node })
+      selected: selected(node) || own.some(selected), unreadable: Boolean(decoded.unavailable), node })
   }
   const fieldPage = yield* query(document, child(row, rules.fields), 16)
   const fields = fieldPage.nodes.filter(node => node.visible)
@@ -95,9 +104,11 @@ export function* readQuestion(document, row, paper) {
   const numberNodes = rules.number ? yield* nodes(document, child(row, rules.number), 1) : []
   const singleNumber = paper.single && rules.singleNumber ? yield* nodes(document, rules.singleNumber, 1) : []
   const number = Number((singleNumber[0]?.text || numberNodes[0]?.text || heading[0]?.text || '').match(/^\s*(\d+)/)?.[1]) || row.index
-  const publicOptions = options.map(({ node, ...option }) => option)
+  const publicOptions = options.map(({ node, unreadable, ...option }) => unreadable
+    ? { ...option, text: '〔请核对原图〕' } : option)
   const id = JSON.stringify([document.frameId, document.loaderId, document.url, row.index,
-    stableId([number, stem, type, publicOptions.map(({ key, text }) => ({ key, text })), fields.length])])
+    stableId([number, stem, type, options.map(({ key, text }) => ({ key, text })), fields.length])])
+  if (stemDecoded.unavailable) stem = '〔题干文字需核对原图〕'
   return { id, number, ...(grouped ? { listening_groups: groups.length } : {}), order: paper.single ? number : row.index, stem, type, supported: !unsupported, visual: visual || fontUncertain,
     subject_type: type === 'multiple' && rules.alternateType && /不定项/.test(heading[0]?.text || '') ? rules.alternateType : rules.subjectTypes?.[type] || 0, options: publicOptions,
     blanks: fields.map((field, index) => ({ index: index + 1, filled: field.hasValue })),
@@ -208,7 +219,8 @@ export function* readQuestions(args) {
       Object.assign(question, material)
     }
   }
-  return result('questions', '仅返回本批题目及实填值；没有保存或交卷。', {
+  const needsVisual = batch.questions.some(q => q.visual && !q.supported)
+  return result('questions', needsVisual ? '含图片或未能可靠识别的文字。请用页面截图核对原题，不要按未确认的文字自动填写。' : '仅返回本批题目及实填值；没有保存或交卷。', {
     assignment_id: batch.paper.assignmentId, title: batch.paper.title,
     questions: batch.questions.map(publicQuestion), total: Math.max(batch.paper.total, batch.paper.declared), next_offset: batch.next_offset,
   })
