@@ -249,10 +249,10 @@ export function* inspectChapter() {
 }
 
 /** Descendants are reached through exact owner elements, never URL substring matches. */
-export function* taskDocuments(kind) {
-  const all = yield* documents()
+export function* taskDocuments(kind, current) {
+  const all = current?.all || (yield* documents())
   if (!chapterIdentity(all[0].url)) return all
-  const state = yield* readChapterState()
+  const state = current || (yield* readChapterState(all))
   if (state.error || !state.loaded) return []
   const queue = [], found = [], seen = new Set()
   for (const job of state.jobs.filter(job => job.kind === kind && job.selector)) {

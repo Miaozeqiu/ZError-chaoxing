@@ -21,6 +21,47 @@ const entry = (id, contents, nested = '') => `<div id="cur${id}" class="chapter_
 const directory = html => framedHost(html, base + '/mycourse/studentcourse' + course, [])
 const catalog = io => execute('catalog', { kind:'chapters', read_only:true }, io)
 
+const paper = '<div class="questionLi"><h3 class="mark_name">单选题 学生测验</h3>' +
+  '<button class="answerBg">A. 甲</button><button class="answerBg">B. 乙</button></div>'
+function delayedQuiz() {
+  return framedHost('<div id="coursetree">' + sidebar(101, counter(1)) + '</div><iframe id="iframe"></iframe>', studyURL, [
+    { id:'cards', selector:'#iframe', url:cardURL, html:quiz },
+    { id:'module', parent:'cards', selector:'#quiz', url:base + '/ananas/modules/work/index.html', html:'' },
+    { id:'paper', parent:'module', selector:'#frame_content', url:base + '/mooc-ans/work/doHomeWorkNew' + course + '&knowledgeid=101', html:'' },
+  ])
+}
+
+test('one read waits for the owned module, its paper and the late question without opening the iframe URL', async () => {
+  const io = delayedQuiz()
+  let waits = 0
+  io.onWait = () => {
+    if (++waits === 2) io.child('module').window.document.body.innerHTML = '<iframe id="frame_content"></iframe>'
+    if (waits === 5) io.child('paper').window.document.body.innerHTML = paper
+  }
+  try {
+    await execute('sync_page', {}, io)
+    assert.equal(waits, 0)
+    const batch = await execute('read_questions', {}, io)
+    assert.equal(batch.questions.length, 1)
+    assert.match(batch.questions[0].stem, /学生测验/)
+    assert.equal(waits, 5)
+    assert(!io.events.some(e => /document\.(click|navigate|fill)|model.generate/.test(e.op)))
+  } finally { io.close() }
+})
+
+test('never wait across a changed chapter or repeat a write while the quiz is unavailable', async () => {
+  for (const changed of [true, false]) {
+    const io = delayedQuiz()
+    if (changed) io.onWait = () => { io.navigate(studyURL.replace('101','102')) }
+    try {
+      const result = await execute('auto_answer', {}, io)
+      assert.equal(result.status, changed ? 'stale' : 'quiz_loading')
+      if (!changed) assert(result.pageLoadTimedOut && result.noProgress && result.complete === false)
+      assert(!io.events.some(e => /document\.(click|navigate|fill)|model.generate/.test(e.op)))
+    } finally { io.close() }
+  }
+})
+
 test('a pending owned quiz beats a zero sidebar count in study, inspection and automatic page sync', async () => {
   for (const marker of [counter(0), '<i class="icon_Completed"></i>', '<span class="orangeNew">0</span>']) {
     const io = chapter(quiz, marker)

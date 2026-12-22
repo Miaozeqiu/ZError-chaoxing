@@ -1,6 +1,7 @@
 import { call, documents, result } from './host.js'
-import { readChapterState, directoryState } from './chapterState.js'
-import { readQuestions } from './questions.js'
+import { readChapterState, directoryState, taskDocuments } from './chapterState.js'
+import { readBatch } from './questions.js'
+import { publishBatch } from './paper.js'
 import { courseIdentity } from './courses.js'
 export function* syncPage(args) {
   const state = yield* readChapterState()
@@ -20,6 +21,10 @@ export function* syncPage(args) {
         hint: directory.truncated || directory.unknown ? '目录仍有未确认条目。' : '' }) })
     }
   }
-  const questions = yield* readQuestions({ offset: args.offset || 0, limit: 8 })
+  // Background sync is a single observation. Reuse its verified chapter and
+  // let the next sync handle a delayed frame instead of blocking foreground work.
+  const docs = yield* taskDocuments('quiz', state)
+  const questions = yield* readBatch({ offset: args.offset || 0, limit: 8 }, docs)
+  if (!questions.error) yield* publishBatch(questions.paper, questions.questions)
   return result('synced','已自动同步当前网站的章节或题目状态。', { next_offset: questions.next_offset ?? -1, retryAfterMs: questions.next_offset >= 0 ? 100 : 5000 })
 }

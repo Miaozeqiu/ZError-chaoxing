@@ -1,12 +1,12 @@
 import { call, result } from './host.js'
 import { answerService } from './rules.js'
-import { readBatch, answerQuestions, transcribeQuestion } from './questions.js'
+import { studentBatch, batchProblem, answerQuestions, transcribeQuestion } from './questions.js'
 import { publishBatch } from './paper.js'
 import { plan, official } from './answerPlan.js'
 import { session, cachedAnswers, serverAnswers } from './bank.js'
 export function* autoAnswer(args) {
-  const batch = yield* readBatch({ ...args, limit: Math.min(args.limit || 4, 4) })
-  if (batch.error) return result(batch.error, '请打开唯一的目标作答页。')
+  const batch = yield* studentBatch({ ...args, limit: Math.min(args.limit || 4, 4) })
+  if (batch.error) return batchProblem(batch.error)
   const { paper, questions } = batch
   yield* publishBatch(paper, questions)
   if (paper.stage !== 'do') return result('read_only', '当前是讲评或解析页，未填写答案。')

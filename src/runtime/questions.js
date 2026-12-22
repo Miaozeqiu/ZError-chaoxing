@@ -1,6 +1,6 @@
-import { readChapterState, taskDocuments } from './chapterState.js'
+import { chapterIdentity, readChapterState, taskDocuments } from './chapterState.js'
 import { decodeText } from './font.js'
-import { sameDocument, call, child, nodes, query, one, click, pause, stableId, result } from './host.js'
+import { DocumentChanged, documents, loadDelays, loadTimeout, sameDocument, call, child, nodes, query, one, click, pause, stableId, result } from './host.js'
 import { questions as rules, paperForURL } from './rules.js'
 import { paperMetadata, publishBatch } from './paper.js'
 const selected = node => node.checked || node.attributes['aria-checked'] === 'true' || new RegExp(rules.selectedClass).test(node.attributes.class)
@@ -117,8 +117,46 @@ export function* readQuestion(document, row, paper) {
     _options: options, _fields: fields, _document: document, _row: row, _paper: paper }
 }
 export const publicQuestion = ({ _options, _fields, _document, _row, _paper, ...question }) => question
-export function* readBatch(args) {
-  const candidates = [], docs = yield* taskDocuments('quiz')
+// The chapter, its task card, the quiz container and the actual paper can
+// finish loading at different times. Retry observation only, before any model
+// call or write. Never follow an iframe URL as a top-level navigation.
+export function* studentBatch(args) {
+  const first = yield* documents(), root = first[0]
+  if (!chapterIdentity(root.url)) return yield* readBatch(args, first)
+  let tab, job
+  for (const delay of loadDelays) {
+    if (delay) yield* pause(delay)
+    try {
+      const all = delay ? yield* documents() : first
+      if (!sameDocument(root, all[0])) return { error: 'stale' }
+      const state = yield* readChapterState(all)
+      if (state.error === 'chapter_unconfirmed') continue
+      if (state.error) return { error: state.error }
+      if (tab && tab !== state.tab) return { error: 'stale' }
+      tab = state.tab
+      if (!state.loaded) continue
+      const quizzes = state.jobs.filter(n => n.kind === 'quiz')
+      if (!quizzes.length) return { error: 'no_quiz' }
+      if (quizzes.length !== 1) return { error: 'ambiguous' }
+      const identity = stableId([quizzes[0].id, quizzes[0].title, quizzes[0].selector])
+      if (job && job !== identity) return { error: 'stale' }
+      job = identity
+      const batch = yield* readBatch(args, yield* taskDocuments('quiz', state))
+      if (batch.error !== 'not_found' || args.offset || args.assignment_id) return batch
+    } catch (error) {
+      if (!(error instanceof DocumentChanged)) throw error
+    }
+  }
+  return { error: 'quiz_loading' }
+}
+export function batchProblem(error) {
+  if (error === 'quiz_loading') return loadTimeout(error, '当前章节的测验内容尚未加载，未填写。')
+  if (error === 'no_quiz') return result(error, '当前页签未发现测验任务，请核对目标小节。', { noProgress: true })
+  if (error === 'stale') return result(error, '当前小节或测验已经变化，请重新核对目标。', { noProgress: true })
+  return result(error, '未确认唯一的当前作业或章节测验。请核对目标，不要直接打开内嵌页地址。')
+}
+export function* readBatch(args, existing) {
+  const candidates = [], docs = existing || (yield* taskDocuments('quiz'))
   const range = args.question_range
   if (range && (!Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) || range.start < 1 || range.end < range.start || range.end > 10000)) return { error: 'invalid_range' }
   for (const document of docs) {
@@ -208,8 +246,8 @@ export function* transcribeQuestion(question) {
 }
 
 export function* readQuestions(args) {
-  const batch = yield* readBatch(args)
-  if (batch.error) return result(batch.error, '未确认唯一的当前作业或章节测验；请打开目标页面。')
+  const batch = yield* studentBatch(args)
+  if (batch.error) return batchProblem(batch.error)
   yield* publishBatch(batch.paper, batch.questions)
   if (args.transcribe) {
     for (const question of batch.questions) {
@@ -220,7 +258,7 @@ export function* readQuestions(args) {
     }
   }
   const needsVisual = batch.questions.some(q => q.visual && !q.supported)
-  return result('questions', needsVisual ? '含图片或未能可靠识别的文字。请用页面截图核对原题，不要按未确认的文字自动填写。' : '仅返回本批题目及实填值；没有保存或交卷。', {
+  return result('questions', needsVisual ? '已做字形识别，仍有文字或图片需核对。直接用 browser_screenshot 核对原图，不重复解码或读网页。截图无法确认时指出具体缺项，不猜测、不填写。' : '仅返回本批题目及实填值；没有保存或交卷。', {
     assignment_id: batch.paper.assignmentId, title: batch.paper.title,
     questions: batch.questions.map(publicQuestion), total: Math.max(batch.paper.total, batch.paper.declared), next_offset: batch.next_offset,
   })

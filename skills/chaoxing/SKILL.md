@@ -6,10 +6,11 @@ license: MIT
 
 # 学习通
 
-本站流程由本仓库的 `runtime.json` 提供，软件只执行通用浏览器命令、凭据隔离和权限校验。不要调用旧版平台工具或猜测宿主中有本网站专用能力。
+只处理学生操作。直接打开个人空间 `https://i.chaoxing.com/`，到站后使用本站工具，无需提前加载定义。只认「我学的课」，不操作教师课程，不用校园题库或历史对话代替当前课表。
 
 - 已确认在目标课程内，执行章节任务直接用 `study`。否则在学习通个人空间 `https://i.chaoxing.com/` 调用 `browser_site_chaoxing__catalog({})`，工具默认切换并只返回「我学的课」。不加 read_only，不手动点菜单或页签。只在 `login_required` 时登录。只有成功返回的列表可用于选课，读取失败不能推断没有某门课，也不要在外层页面搜索。
 - 按用户描述、课程全名和教师选择，有歧义先询问。执行章节任务直接用 `browser_site_chaoxing__start_course` 传所选 `open_id`，不预先开课或查目录。仅查看用 `catalog({"kind":"courses","open_id":"所选id"})`，加 `include_chapters=true` 可一并查看目录，不进入小节。标识失效时重新核对返回列表，不猜 ID 或拼网址。
+- 找不到指定课时，按 next_offset 续读，有下一页才传 next_page=true，有 folders 才传 folder_id 查对应文件夹。已读范围仍无匹配就列出该账号能看到的候选，请用户确认账号或课名。不要切换账号、换库、打开无关课程或在网页重复搜索。文件夹的结果仅代表该文件夹。
 - `pageLoadTimedOut=true` 或 `student_unconfirmed` 时保留原页，报告阻塞，不重新导航、点击或反复读空页。用户继续时优先核对原检查点。
 - 登录入口为 `https://i.chaoxing.com/`，未登录时会跳到登录页。进入站内后直接调用 `browser_site_chaoxing__login`，无需另行安装或读取附录。账号密码只在聊天中的安全表单填写，等待用户点击「继续」。模型不会读取密码。`loggedIn=true` 即可确认。`pending` 时用 `browser_get_page` 只读核对当前标签的账号和课程菜单或退出入口，证据充分即可结束登录任务，不再填写或提交。
 - 返回 `captcha` 时识别附带的验证码原图，携带同一个 `captcha_id` 和 `captcha_code` 再调用。密码错误与验证码失效分开处理，不能重复提交错误密码。验证码变化或文档更换后重新获取。

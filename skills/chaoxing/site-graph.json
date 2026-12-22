@@ -32,6 +32,7 @@
     {
       "id": "space",
       "title": "空间",
+      "entryUrl": "https://i.chaoxing.com/",
       "path": "i.chaoxing.com · #frame_content",
       "summary": "登录后的个人空间。调用 catalog 获取学生课表。",
       "structure": "由 catalog 自动定位学生课程并返回名称、教师和 id。按返回的 id 进入课程，不直接操作内嵌页。",
