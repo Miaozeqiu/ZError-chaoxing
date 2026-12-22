@@ -1,4 +1,5 @@
-import { chapterIdentity, readChapterState, taskDocuments } from './chapterState.js'
+import { chapterIdentity, publicChapter, readChapterState, taskDocuments } from './chapterState.js'
+import { parameters } from './courses.js'
 import { decodeText } from './font.js'
 import { DocumentChanged, documents, loadDelays, loadTimeout, sameDocument, call, child, nodes, query, one, click, pause, stableId, result } from './host.js'
 import { questions as rules, paperForURL } from './rules.js'
@@ -58,12 +59,15 @@ export function* readQuestion(document, row, paper) {
   }
   const controls = yield* nodes(document, child(row, listening ? '.num_option' : 'input, [aria-checked], .num_option, .before'), 40)
   const choiceBodies = listening ? yield* nodes(document, child(row, rules.choiceText), 40) : []
-  const options = []; let optionTooLong = false
+  const options = []; let optionTooLong = false, explicitKeys = true
   for (const node of rawOptions) {
     const own = controls.filter(control => control.selector.startsWith(node.selector + ' > '))
+    const labels = new Set(own.filter(control => control.visible && !control.disabled)
+      .map(control => control.text.trim()).filter(text => /^[A-Z]$/.test(text)))
     const label = own.find(control => /^[A-Z]$/.test(control.choice || ''))?.choice
       || own.find(control => /^[A-Z]$/.test(control.text.trim()))?.text.trim()
       || /^([A-Z])(?:[\s.、．)）]|$)/.exec(node.text.trim())?.[1] || String.fromCharCode(65 + options.length)
+    explicitKeys &&= labels.size === 1 && labels.has(label) && label === String.fromCharCode(65 + options.length)
     const body = listening ? choiceBodies.filter(el => el.selector.startsWith(node.selector + ' > '))
       : rules.choiceText ? yield* nodes(document, child(node, rules.choiceText), 1) : []
     const decoded = yield* decodeText(document, body[0] || node, body[0]?.text || node.text)
@@ -93,9 +97,14 @@ export function* readQuestion(document, row, paper) {
   const grouped = promptsVerified && groups.length > 0 && groups.length <= 8 && options.length === groups.length * 4
     && options.every((o,i) => o.key === (1 + Math.floor(i / 4)) + 'ABCD'[i % 4] && o.text && o.node.visible && !o.node.disabled)
     && !fontUncertain && !visual && !stemTooLong && !optionTooLong && !optionPage.truncated && !fieldPage.total
-  const unsupported = listening || fontUncertain || stemTooLong || optionTooLong || optionPage.truncated || fieldPage.truncated || !readable || new Set(options.map(option => option.key)).size !== options.length || !stem || visual || type === 'unknown'
+  const unsupportedShape = listening || stemTooLong || optionTooLong || optionPage.truncated || fieldPage.truncated || !readable || new Set(options.map(option => option.key)).size !== options.length || !stem || visual || type === 'unknown'
     || /材料题|完形|完型|听力|简答|论述/.test(heading[0]?.text.slice(0, 100) || '')
     || (type === 'completion' ? !fields.length || options.length > 0 : options.length < 2 || options.length > 16 || fields.length > 0)
+  // Only uncertain option fonts may be resolved from a screenshot. A missing
+  // stem, image, inferred key, hidden row or incomplete layout stays blocked.
+  const reviewable = !unsupportedShape && fontUncertain && !stemDecoded.unavailable && !headingNode?.textTruncated
+    && paper.kind === 'quiz' && paper.stage === 'do' && type === 'single' && explicitKeys && !row.textTruncated
+    && options.every(o => o.text && o.node.selector && o.node.visible && !o.node.disabled && !o.node.textTruncated)
   let review = rules.review ? yield* nodes(document, child(row, rules.review), 1) : []
   if (rules.reviewMarker) {
     const markers = (yield* nodes(document, child(row, rules.reviewMarker), 3)).filter(node => node.visible)
@@ -106,10 +115,11 @@ export function* readQuestion(document, row, paper) {
   const number = Number((singleNumber[0]?.text || numberNodes[0]?.text || heading[0]?.text || '').match(/^\s*(\d+)/)?.[1]) || row.index
   const publicOptions = options.map(({ node, unreadable, ...option }) => unreadable
     ? { ...option, text: '〔请核对原图〕' } : option)
-  const id = JSON.stringify([document.frameId, document.loaderId, document.url, row.index,
-    stableId([number, stem, type, options.map(({ key, text }) => ({ key, text })), fields.length])])
+  const id = JSON.stringify([document.frameId, document.loaderId, stableId(document.url), row.index,
+    stableId([number, stem, type, options.map(({ key, text, unreadable }) => ({ key, text, unreadable })), fields.length])])
   if (stemDecoded.unavailable) stem = '〔题干文字需核对原图〕'
-  return { id, number, ...(grouped ? { listening_groups: groups.length } : {}), order: paper.single ? number : row.index, stem, type, supported: !unsupported, visual: visual || fontUncertain,
+  return { id, number, ...(grouped ? { listening_groups: groups.length } : {}), order: paper.single ? number : row.index, stem, type, supported: !unsupportedShape && !fontUncertain, visual: visual || fontUncertain,
+    ...(reviewable ? { visual_reviewable: true } : {}),
     subject_type: type === 'multiple' && rules.alternateType && /不定项/.test(heading[0]?.text || '') ? rules.alternateType : rules.subjectTypes?.[type] || 0, options: publicOptions,
     blanks: fields.map((field, index) => ({ index: index + 1, filled: field.hasValue })),
     actual: type === 'completion' ? { blanks: actualBlanks } : { choices: options.filter(option => option.selected).map(option => option.key) },
@@ -258,7 +268,7 @@ export function* readQuestions(args) {
     }
   }
   const needsVisual = batch.questions.some(q => q.visual && !q.supported)
-  return result('questions', needsVisual ? '已做字形识别，仍有文字或图片需核对。直接用 browser_screenshot 核对原图，不重复解码或读网页。截图无法确认时指出具体缺项，不猜测、不填写。' : '仅返回本批题目及实填值；没有保存或交卷。', {
+  return result('questions', needsVisual ? '用 browser_screenshot 核对原图，不重复读网页。仅在要求作答且 visual_reviewable=true 时，核实全部选项后用 answer_questions，附 reviewed_options（按字母顺序列出全部选项原文，不含字母）。看不清或不支持则停止，不手动点击。' : '仅返回本批题目及实填值；没有保存或交卷。', {
     assignment_id: batch.paper.assignmentId, title: batch.paper.title,
     questions: batch.questions.map(publicQuestion), total: Math.max(batch.paper.total, batch.paper.declared), next_offset: batch.next_offset,
   })
@@ -267,7 +277,7 @@ export function* currentQuestion(id) {
   let parts
   try { parts = JSON.parse(id) } catch { return null }
   if (!Array.isArray(parts) || parts.length !== 5 || !Number.isSafeInteger(parts[3]) || parts[3] < 1 || parts[3] > 10000) return null
-  const document = (yield* taskDocuments('quiz')).find(doc => doc.frameId === parts[0] && doc.loaderId === parts[1] && doc.url === parts[2])
+  const document = (yield* taskDocuments('quiz')).find(doc => doc.frameId === parts[0] && doc.loaderId === parts[1] && stableId(doc.url) === parts[2])
   const base = document && paperForURL(document.url)
   if (!base) return null
   const [row] = yield* nodes(document, rules.rows, 1, parts[3] - 1)
@@ -275,6 +285,77 @@ export function* currentQuestion(id) {
   const rows = yield* query(document, rules.rows, 1)
   const paper = yield* paperMetadata(document, base, rows.total), question = yield* readQuestion(document, row, paper)
   return question.id === id ? question : null
+}
+
+function reviewedChoice(question, texts) {
+  if (texts === undefined) return question.supported
+  if (!question.visual_reviewable || !Array.isArray(texts) || texts.length !== question.options.length) return false
+  const labels = texts.map(normalize)
+  return new Set(labels).size === labels.length && question._options.every((o, i) =>
+    labels[i] && labels[i].length <= 400 && !/核对原图|未识别|无法识别|^[?？…]+$/.test(labels[i])
+    && (o.unreadable || labels[i] === o.text))
+}
+
+export function* submitQuiz(args) {
+  if (!args.confirm) return result('authorization_required', '未声明已获得本次交卷授权，未点击。只有用户已明确授权时才可传 confirm=true。不得改用网页点击。', { noProgress: true })
+  const state = yield* readChapterState()
+  if (state.error || !state.loaded || !state.pending || state.complete
+    || state.jobs.filter(j => j.kind === 'quiz').length !== 1 || !state.jobs.some(j => j.kind === 'quiz' && !j.done))
+    return result('not_pending', '未确认唯一待办的章节测验。停止提交，不得改用网页点击。', { noProgress: true, chapter: publicChapter(state) })
+  const docs = yield* taskDocuments('quiz', state)
+  const papers = docs.filter(doc => paperForURL(doc.url)?.kind === 'quiz')
+  if (papers.length !== 1) return result('review_required', '未确认当前章节所属的唯一测验，不提交。', { noProgress: true })
+  const doc = papers[0], base = paperForURL(doc.url), params = parameters(doc.url)
+  const [courseId, clazz, chapterId] = state.key.split(':')
+  if (!/^https:\/\/(?:[\w-]+\.)*chaoxing\.com\/(?:mooc-ans\/)?work\/doHomeWork(?:New)?\/?(?:[?#]|$)/i.test(doc.url)
+    || !params || params.courseid !== courseId || (params.classid || params.clazzid) !== clazz
+    || (params.knowledgeid || params.chapterid) !== chapterId) {
+    return result('review_required', '未核实试卷属于当前课程、班级和小节，不提交。', { noProgress: true })
+  }
+  const rows = yield* query(doc, rules.rows, 8)
+  const paper = yield* paperMetadata(doc, base, rows.total)
+  const changed = () => result('review_required', '题目、选项、实填或题数与核对记录不一致，不提交。', { noProgress: true })
+  if (base.stage !== 'do' || base.single || rows.truncated || rows.total !== args.reviewed.length
+    || rows.nodes.length !== rows.total || (paper.declared && paper.declared !== rows.total)) return changed()
+  for (const [i, row] of rows.nodes.entries()) {
+    if (!row.visible || !row.selector) return changed()
+    const q = yield* readQuestion(doc, row, paper), expected = args.reviewed[i]
+    if (q.id !== expected.question_id || !['single','multiple','judgement'].includes(q.type)
+      || !reviewedChoice(q, expected.reviewed_options) || !expected.choices.length
+      || (q.type !== 'multiple' && expected.choices.length !== 1)
+      || q.actual.choices.length !== expected.choices.length || q.actual.choices.some((key,j) => key !== expected.choices[j])) return changed()
+  }
+  const current = yield* readChapterState()
+  if (current.error || !current.loaded || !current.pending || current.complete || current.key !== state.key
+    || current.tab !== state.tab || !sameDocument(current.document, state.document)
+    || current.jobs.filter(j => j.kind === 'quiz').length !== 1 || !current.jobs.some(j => j.kind === 'quiz' && !j.done)
+    || !(yield* taskDocuments('quiz', current)).some(d => sameDocument(d, doc))) return changed()
+  const receipt = yield* submitCheckedPaper(current.document, paper, args.phase, true)
+  if (receipt.status !== 'confirmation_requested') return receipt
+  const job = current.jobs.find(j => j.kind === 'quiz')
+  let recorded
+  // A submitted paper can be replaced before its task credit arrives. Only
+  // observe the same chapter and job. Never replay the confirmation click.
+  for (const ms of [300,700,1500,3000,5000]) {
+    yield* pause(ms)
+    try {
+      const after = yield* readChapterState()
+      if (after.error || !after.loaded) continue
+      if (current.key !== after.key || current.tab !== after.tab || !sameDocument(current.document, after.document)) break
+      const quizzes = after.jobs.filter(j => j.kind === 'quiz')
+      if (quizzes.length !== 1 || quizzes[0].id !== job.id || quizzes[0].title !== job.title) break
+      if (!quizzes[0].done) { recorded = undefined; continue }
+      recorded = result('quiz_recorded', after.complete
+        ? '同一测验任务点已完成，章节剩余数为零。无需再次截图或读状态，不重复提交。'
+        : '测验任务点已完成，章节剩余数尚未归零。不能据此认定整节完成，不重复提交。',
+        { complete: !!after.complete, chapter: publicChapter(after) })
+      // The last task icon can update before the chapter counter.
+      if (after.complete || after.jobs.some(j => !j.done) || current.remaining > 1) break
+    } catch (error) {
+      if (!(error instanceof DocumentChanged)) throw error
+    }
+  }
+  return recorded || receipt
 }
 
 // Only request the visible chapter-quiz submission after checking every group
@@ -299,10 +380,16 @@ export function* submitListening(args) {
     if (!track.listening_id || track.listening_id !== expected.listening_id) return result('review_required','听力材料已变化，未提交。')
     paper = current._paper
   }
-  const root = state.document
+  return yield* submitCheckedPaper(state.document, paper, args.phase)
+}
+
+const plainConfirmation = dialogs => dialogs.length === 1 && !dialogs[0].textTruncated
+  && /^提示确认提交[?？]提交取消$/.test(dialogs[0].text.replace(/\s+/g,''))
+
+function* submitCheckedPaper(root, paper, phase, checkDialog = false) {
   const dialogs = (yield* nodes(root, '.popDiv.Marking')).filter(n => n.visible)
-  if (args.phase === 'confirm') {
-    if (dialogs.length !== 1 || !/^提示确认提交[?？]提交取消$/.test(dialogs[0].text.replace(/\s+/g,''))) {
+  if (phase === 'confirm') {
+    if (!plainConfirmation(dialogs)) {
       return result('review_required','未发现单纯的提交确认框。请核对网站提示，不重试。')
     }
     const button = yield* one(root, child(dialogs[0],'.popBottom > a#popok'),true)
@@ -314,6 +401,21 @@ export function* submitListening(args) {
   const submit = yield* one(paper.document, 'a.btnSubmit.workBtnIndex', true)
   if (!submit || submit.disabled || submit.text.trim() !== '提交') return result('unavailable','未确认唯一可用的提交按钮。')
   yield* click(paper.document, submit)
+  if (checkDialog) {
+    for (const ms of [150,350,750,1500,2500,4000]) {
+      yield* pause(ms)
+      let next
+      try { next = (yield* nodes(root, '.popDiv.Marking')).filter(n => n.visible) }
+      catch (error) {
+        if (!(error instanceof DocumentChanged)) throw error
+        break
+      }
+      if (plainConfirmation(next))
+        return result('confirmation_required','当前测验已出现单纯确认框，仅用相同核对记录和 phase=confirm 确认一次。')
+      if (next.length > 1) break
+    }
+    return result('submission_requested', '已请求提交，未确认单纯确认框。只读核对章节记录，不再点击提交。')
+  }
   return result('submission_requested','已点击提交，请检查确认对话框或平台完成标记。结果未明时不要重复提交。')
 }
 
@@ -350,8 +452,11 @@ export function* answerQuestions(args) {
       if (!verified) break
       continue
     }
-    if (!question.supported || question._paper.stage !== 'do' || answer.listening_id) { finish('unsupported'); continue }
+    if (!reviewedChoice(question, answer.reviewed_options) || question._paper.stage !== 'do' || answer.listening_id) {
+      finish(question.visual_reviewable ? 'visual_review_required' : 'unsupported'); continue
+    }
     const document = question._document
+    let after
     if (question.type === 'completion') {
       if (answer.choices?.length || !answer.blanks?.length || answer.blanks.length !== question._fields.length || answer.blanks.some(text => !text.trim() || text.length > 4000)) { finish('invalid_answer'); continue }
       if (question.actual.blanks.some((text, index) => text && text !== answer.blanks[index])) { finish('existing_answer_conflict'); continue }
@@ -369,10 +474,10 @@ export function* answerQuestions(args) {
         || choices.some(key => !question.options.some(option => option.key === key))) { finish('invalid_answer'); continue }
       if (question.options.some(option => option.selected && !choices.includes(option.key))) { finish('existing_answer_conflict'); continue }
       for (const option of question._options) if (choices.includes(option.key) && !option.selected) yield* click(document, option.node)
-      const after = yield* currentQuestion(answer.question_id)
+      after = yield* currentQuestion(answer.question_id)
       finish(after && after.options.every(option => option.selected === choices.includes(option.key)) ? 'verified' : 'unconfirmed')
     }
-    const after = yield* currentQuestion(answer.question_id)
+    if (question.type === 'completion') after = yield* currentQuestion(answer.question_id)
     if (after) yield* publishBatch({ ...after._paper, total: Math.max(args.total || 0, after._paper.total, after._paper.declared, after.number) }, [{ ...after, status: items.at(-1).status === 'verified' ? 'filled' : 'unverified', source: answer.source || 'agent' }], 'result')
   }
   if (args.save_draft && items.length && items.every(item => item.status === 'verified') && args.answers.every(a => a.listening_id)) {
@@ -386,5 +491,6 @@ export function* answerQuestions(args) {
       }
     }
   }
-  return result('answers_reviewed', '已逐题回读；verified 仅表示网页实填一致。未保存或交卷。', { items })
+  const needsReview = items.some(item => item.status === 'visual_review_required')
+  return result('answers_reviewed', needsReview ? '需要先用截图逐项核对，再传完整 reviewed_options。不猜测、不改用网页控件。' : '仅 verified 表示实填一致。未保存或交卷。其他状态请停下核对，不重复点击。', { items })
 }

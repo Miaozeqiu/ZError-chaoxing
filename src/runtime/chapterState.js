@@ -240,6 +240,10 @@ export function* readChapterState(existing) {
   state.loaded = state.jobs.length === containers.total
   return !state.loaded || state.jobs.some(job => !job.done) ? unconfirmed(state) : state
 }
+export const directoryItem = (row, directory) => ({
+  id: row.key, title: [row.number, row.title].filter(Boolean).join(' '), kind: 'chapters',
+  status: directory.noTasks ? 'no_tasks' : directory.inconsistent ? 'unknown' : row.complete ? 'complete' : row.pending ? 'pending' : 'unknown', url: '',
+})
 export const publicChapter = state => ({ key: state.key, course_key: state.key?.split(':').slice(0, 2).join(':'), title: state.title || '', number: state.number || '',
   tab: state.tab || 1, total_tabs: state.tabs?.length || 0, remaining: state.remaining ?? -1, complete: Boolean(state.complete), loaded: Boolean(state.loaded), content_only: Boolean(state.contentOnly),
   jobs: (state.jobs || []).map(job => ({ id: job.id, title: job.title, kind: job.kind, status: job.done ? 'complete' : 'pending', url: '' })) })

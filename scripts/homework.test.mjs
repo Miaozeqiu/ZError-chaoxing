@@ -14,6 +14,117 @@ const fixture = (t, html, opened = true, url = work) => {
 }
 const catalog = (io, args = {}) => execute('catalog', { kind: 'homework', ...args }, io)
 const clicks = io => io.events.filter(e => e.op === 'document.click')
+function studentSpace(t) {
+  const io = framedHost('<iframe id="frame_content"></iframe>', 'https://i.chaoxing.com/base', [
+    { id: 'courses', selector: '#frame_content', url: 'https://mooc2-ans.chaoxing.com/mooc2-ans/visit/interaction',
+      html: '<button class="tab-item current" coursetype="1">我学的课</button>' +
+        '<ul id="courseList"><li><h3>同名练习</h3><a href="' + course + '">学习</a></li></ul>' },
+    { id: 'work', selector: '#work', url: work, html: list(row('同名练习')) },
+  ])
+  t.after(() => io.close())
+  const navigate = io.navigate
+  io.navigate = url => navigate(url, entry)
+  io.onClick = node => {
+    assert.equal(node.title, '作业')
+    io.window.document.body.innerHTML += frame
+  }
+  return io
+}
+
+test('a student course id lists assignments in one call and never selects a paper by title', async t => {
+  const io = studentSpace(t)
+  const [courseItem] = (await execute('catalog', {}, io)).items
+  const data = await catalog(io, { open_id: courseItem.id, title: courseItem.title })
+  assert.equal(data.status, 'listed')
+  assert.equal(data.title, courseItem.title)
+  assert.equal(data.all_read, true)
+  assert.deepEqual(data.items.map(item => item.title), [courseItem.title])
+  assert.equal(io.events.filter(e => e.op === 'document.navigate').length, 1)
+  assert.equal((await catalog(io, { title: courseItem.title })).status, 'listed')
+  assert.deepEqual(clicks(io).map(e => e.args.document.frameId), ['root'])
+  assert.equal((await catalog(io, { open_id: data.items[0].id })).status, 'opened')
+  assert.deepEqual(clicks(io).map(e => e.args.document.frameId), ['root', 'work'])
+})
+test('a read-only, stale or mixed-scope course selection does not navigate or click', async t => {
+  const io = studentSpace(t)
+  const open_id = (await execute('catalog', {}, io)).items[0].id
+  assert.equal((await catalog(io, { open_id, read_only: true })).status, 'course')
+  assert.equal((await catalog(io, { open_id, next_page: true })).status, 'invalid_scope')
+  assert.equal((await catalog(io, { open_id: '同名练习' })).status, 'invalid_id')
+  io.child('courses').window.document.querySelector('a').href = course.replace('clazzid=20', 'clazzid=21')
+  assert.equal((await catalog(io, { open_id })).status, 'stale_course')
+  assert(!io.events.some(e => ['document.click', 'document.navigate'].includes(e.op)))
+})
+test('a class switch between the verified course landing and the homework menu aborts before clicking', async t => {
+  const io = studentSpace(t)
+  const open_id = (await execute('catalog', {}, io)).items[0].id
+  const executeHost = io.execute
+  io.execute = async (op, args) => {
+    const reply = await executeHost(op, args)
+    if (op === 'document.list' && reply.documents[0].url === course) io.navigate(course.replace('clazzid=20', 'clazzid=21'))
+    return reply
+  }
+  assert.equal((await catalog(io, { open_id })).status, 'course_changed')
+  assert.equal(clicks(io).length, 0)
+})
+test('the menu, homework frame and count can load slowly without polling or clicking from the agent', async t => {
+  const io = fixture(t, '', false)
+  io.window.document.body.innerHTML = ''
+  let elapsed = 0, clickedAt, probedAt
+  io.onClick = () => { clickedAt = elapsed }
+  io.onWait = ms => {
+    elapsed += ms
+    if (elapsed >= 8000 && !clickedAt) io.window.document.body.innerHTML = entry
+    if (clickedAt) probedAt ??= elapsed
+    if (elapsed >= 17000) io.window.document.body.innerHTML = entry + frame
+    if (elapsed >= 22000) io.child('work').window.document.body.innerHTML = list('', '0/0')
+  }
+  const data = await execute('list_homework', {}, io)
+  assert.equal(data.status, 'listed')
+  assert.deepEqual(data.progress, { completed: 0, total: 0 })
+  assert.equal(data.all_read, true)
+  assert.equal(probedAt - clickedAt, 200)
+  assert.equal(clicks(io).length, 1)
+  assert(!io.events.some(e => e.op === 'page.wait'))
+})
+test('a busy list, a transient 0/0 and partial rows cannot hide a later assignment', async t => {
+  const io = fixture(t, '<div aria-busy="true">' + list('', '0/0') + '</div>')
+  let elapsed = 0
+  io.onWait = ms => {
+    elapsed += ms
+    if (elapsed < 7000) return
+    io.child('work').window.document.body.innerHTML = elapsed < 10000
+      ? list('', '0/0') : elapsed < 14000 ? list(row('甲'), '0/2') : list(row('甲') + row('乙'), '0/2')
+  }
+  const data = await execute('list_homework', {}, io)
+  assert.equal(data.all_read, true)
+  assert.deepEqual(data.items.map(i => i.title), ['甲', '乙'])
+  assert.equal(clicks(io).length, 0)
+})
+test('a stalled homework frame returns a bounded no-progress receipt and never invents a zero', async t => {
+  const io = fixture(t, '', false)
+  const data = await execute('list_homework', {}, io)
+  assert.equal(data.status, 'list_unconfirmed')
+  assert.equal(data.pageLoadTimedOut, true)
+  assert.equal(data.noProgress, true)
+  assert.equal(data.total, undefined)
+  assert.equal(clicks(io).length, 1)
+  const waited = io.events.filter(e => e.op === 'browser.wait').reduce((n, e) => n + e.args.ms, 0)
+  assert(waited >= 30000 && waited < 50000)
+})
+test('switching to all must not accept the previous empty filter before the new rows arrive', async t => {
+  const io = fixture(t, list('', '0/0', '<div class="empty">暂无作业</div>'))
+  const doc = io.child('work').window.document
+  doc.querySelectorAll('input')[1].checked = true
+  let elapsed = 0
+  io.onWait = ms => {
+    elapsed += ms
+    if (elapsed >= 1200) doc.body.innerHTML = list(row('未交练习'))
+  }
+  const result = await execute('list_homework', {}, io)
+  assert.deepEqual(result.items.map(item => item.title), ['未交练习'])
+  assert.equal(clicks(io).length, 1)
+})
 test('one catalog call opens the course list, waits for the frame and returns status, progress and visible deadlines', async t => {
   const io = fixture(t, '', false)
   io.onClick = () => { io.window.document.body.innerHTML += frame }

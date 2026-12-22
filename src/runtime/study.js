@@ -1,7 +1,7 @@
-import { DocumentChanged, sameDocument, call, documents, nodes, one, click, pause, checkpoint, stableId, result, urlParts, loadDelays, loadTimeout } from './host.js'
+import { DocumentChanged, sameDocument, call, documents, query, nodes, one, click, pause, checkpoint, stableId, result, urlParts, loadDelays, loadTimeout } from './host.js'
 import { chapter, viewer, discussion } from './rules.js'
 import { chapterRules } from './chapters.ts'
-import { readChapterState, directoryState, publicChapter, taskDocuments, waitForChapter } from './chapterState.js'
+import { readChapterState, directoryItem, directoryState, publicChapter, taskDocuments, waitForChapter } from './chapterState.js'
 import { courseIdentity, courseCatalog } from './courses.js'
 
 export function* readViewer(document, args) {
@@ -127,8 +127,16 @@ function* advanceCourse(state, args) {
     if (directory.noTasks && !directory.truncated) return result('no_tasks',
       '课程目录显示 0/0 个任务点。章节可阅读，没有可执行的计分任务，未确认学习完成。', { complete: false, noProgress: true, total: eligible.length })
     const complete = !directory.truncated && eligible.length > 0 && eligible.every(row => row.complete)
-    return report(state, complete ? 'course_complete' : 'directory_unconfirmed',
-      '已按目录重新核对任务计数；未知条目或未读目录不视为完成。', { complete })
+    if (complete) {
+      // A course directory has no active chapter. A synthetic empty chapter
+      // would contradict the verified directory and invite another read.
+      const label = scope ? '指定范围' : '课程总目录'
+      return result('course_complete', label + '已核实，共 ' + eligible.length + ' 个小节，全部完成，待办为 0。直接汇总，无需再读目录或进入小节。', {
+        complete: true, total: eligible.length,
+        ...(eligible.length <= 8 ? { items: eligible.map(row => directoryItem(row, directory)) } : {}),
+      })
+    }
+    return report(state, 'directory_unconfirmed', '目录仍有未知条目或未读内容，不能确认完成。', { complete: false })
   }
   if (!next.node?.visible || next.node.disabled) return report(state, 'chapter_unavailable', '待完成章节没有唯一可用的打开控件。', { complete: false })
   yield* checkpoint({ phase: 'opening_chapter', course: directory.courseKey, chapter: next.key })
@@ -347,6 +355,38 @@ export function* startCourse(args, resume) {
   yield* checkpoint({ phase: 'course_opened', course: course.key })
   return yield* studyFlow(args)
 }
+const topicText = rows => rows.filter(node => node.visible).map(node => node.text.trim()).filter(Boolean).join('\n').slice(0, 2600)
+
+// The model sees six short samples. Duplicate checks and post receipts must
+// inspect the same set of visible replies, including those beyond the preview.
+function* discussionReplies(document, wanted) {
+  const seen = { replies: [], total: 0, visible: 0, found: false, checked: false }
+  for (let offset = 0; offset < 160;) {
+    const page = yield* query(document, discussion.replies, 16, offset)
+    if (offset && seen.total !== page.total) return seen
+    seen.total = page.total
+    for (let node of page.nodes) {
+      if (!node.visible) continue
+      seen.visible++
+      if (node.text.trim() && seen.replies.length < 6) seen.replies.push(node.text.trim().slice(0, 500))
+      if (!wanted) continue
+      // The host normally caps text at 2048 characters. Only fetch a full
+      // individual node when the clipped prefix could actually match.
+      if (node.textTruncated && wanted.startsWith(node.text.trim())) {
+        if (!node.selector) return seen
+        const detail = yield* call('document.query', { document, selector: node.selector, limit: 1, textLimit: 12000 })
+        const full = detail.nodes[0]
+        if (detail.total !== 1 || !full?.visible || full.textTruncated || !full.text.startsWith(node.text)) return seen
+        node = full
+      }
+      if (!node.textTruncated && node.text.trim() === wanted) seen.found = true
+    }
+    if (!page.truncated) { seen.checked = true; break }
+    if (!wanted || !page.nodes.length) break
+    offset += page.nodes.length
+  }
+  return seen
+}
 export function* discussionFlow(args, resume) {
   if (!discussion) return result('unsupported', '该站点尚无已核实的讨论规则。')
   const documentsNow = yield* taskDocuments('discussion'), candidates = []
@@ -356,27 +396,42 @@ export function* discussionFlow(args, resume) {
   }
   if (candidates.length > 1) return result('ambiguous','存在多个讨论正文，未选择发布目标。')
   for (const { document, topic } of candidates) {
-    const text = topic.map(node => node.text.trim()).filter(Boolean).join('\n').slice(0, 2600)
+    const text = topicText(topic)
     const id = stableId([document, text])
-    const replies = (yield* nodes(document, discussion.replies, 6)).map(node => node.text.trim().slice(0, 500))
-    const base = { discussion_id: id, topic: text, replies }
+    const wanted = args.reply?.trim()
+    const before = yield* discussionReplies(document, wanted)
+    const base = { discussion_id: id, topic: text, replies: before.replies }
     if (!args.reply) return result('discussion', '仅取讨论题目和少量匿名回复；由模型独立组织回复。', base)
-    if (args.discussion_id !== id || args.reply.length > 4000 || !args.reply.trim()) return result('stale', '讨论目标已变化或回复格式无效。', base)
-    if (replies.includes(args.reply.trim())) return result('reply_observed', '已观察到相同正文，不重复发布。', base)
-    if (resume?.state?.phase === 'posting') return result('reply_unconfirmed', '上次发布结果不明确，已停止自动重发，请核对网页。', { ...base, workflowPending: true })
+    if (args.discussion_id !== id || args.reply.length > 4000 || !wanted) return result('stale', '讨论目标已变化或回复格式无效。', base)
+    const replyId = stableId([wanted])
+    const added = (previous, current) => current.checked && current.found
+      && current.visible > previous.visible && current.total > previous.total
+    const observed = current => result('reply_observed', '已回读到新增的同文回复，章节学分仍以平台标记为准。', { ...base, replies: current.replies, complete: false })
+    const pending = () => result('reply_unconfirmed', '尚未确认新增回复，请核对网页，不自动重复发送。', { ...base, workflowPending: true, complete: false })
+    if (resume?.state?.phase === 'posting') {
+      const saved = resume.state
+      return saved.discussion === id && saved.replyId === replyId && added(saved, before) ? observed(before) : pending()
+    }
+    if (before.found) return result('reply_exists', '讨论中已有相同正文，本次未发送，无法确认原回复的作者。', { ...base, complete: false, noProgress: true })
+    if (!before.checked) return result('replies_unconfirmed', '已有回复过多或列表发生变化，无法排除重复，本次未发送。', { ...base, complete: false, noProgress: true })
     const input = yield* one(document, discussion.input, true), submit = yield* one(document, discussion.submit, true)
     if (!input || !submit || input.disabled || submit.disabled) return result('unavailable', '未确认唯一的讨论输入框和发送按钮。', base)
     if (input.hasValue && !(yield* call('document.compare', { document, selector: input.selector, text: args.reply })).matches) return result('draft_conflict', '保留网页中已有的不同草稿。', base)
     yield* call('document.fill', { document, selector: input.selector, text: args.reply })
     if (!(yield* call('document.compare', { document, selector: input.selector, text: args.reply })).matches) return result('draft_unconfirmed', '回复正文未回读一致。', base)
-    yield* checkpoint({ phase: 'posting', url: document.url, discussion: id })
+    if (topicText(yield* nodes(document, discussion.topic, 4)) !== text) return result('stale', '讨论题目已变化，本次未发送。', base)
+    yield* checkpoint({ phase: 'posting', url: document.url, discussion: id, replyId, visible: before.visible, total: before.total })
     yield* click(document, submit)
-    for (let attempt = 0; attempt < 4; attempt++) {
-      yield* pause(250)
-      const after = (yield* nodes(document, discussion.replies, 40)).map(node => node.text.trim())
-      if (after.includes(args.reply.trim())) return result('reply_observed', '已在网页回读到回复，章节学分仍以平台标记为准。', { ...base, replies: after.slice(0, 6).map(text => text.slice(0, 500)) })
+    for (const delay of loadDelays.slice(0, 6)) {
+      if (delay) yield* pause(delay)
+      const after = yield* discussionReplies(document, wanted)
+      if (added(before, after)) {
+        const current = yield* nodes(document, discussion.topic, 4)
+        if (topicText(current) === text) return observed(after)
+        break
+      }
     }
-    return result('reply_unconfirmed', '已点击发布，尚未回读到正文，请核对网页，不自动重复发送。', { ...base, workflowPending: true })
+    return pending()
   }
   return result('not_found', '当前页面没有识别到支持的章节讨论。')
 }

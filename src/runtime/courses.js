@@ -144,11 +144,14 @@ function* studentPage(args) {
   return { error: loadTimeout('student_unconfirmed', '未等到可确认的学生课表，没有读取教师课程。') }
 }
 
-export function* courseCatalog(args) {
+// Course IDs have an ordinal and a two-part fingerprint. Homework IDs have
+// only the fingerprint. The shape routes the request, never authorizes it.
+export const isCourseRowId = id => /^(?:0|[1-9]\d*)-[\da-f]{1,8}-[\da-f]{1,8}$/.test(id)
+
+export function* courseCatalog(args, transition = {}) {
   if ((args.folder_id || args.next_page) && (args.read_only || args.open_id || args.offset || (args.folder_id && args.next_page))) {
     return problem('invalid_scope', '查文件夹或翻页需单独调用，不与只读、选课或偏移量合用。')
   }
-  const transition = {}
   for (let attempt = 0; attempt < 3; attempt++) {
     const view = yield* studentPage(args)
     if (view.error) return view.error
@@ -358,7 +361,7 @@ function* readCourses(args, view, transition) {
         (start + 40 < found.length ? '按 next_offset 继续。' : scope.next ? '可传 next_page=true 续读。' :
           scope.folders.length ? '当前列表未匹配再传 folder_id 查文件夹。' :
             '本范围无匹配就说明所见课程，请用户核对账号或课名，不换库、不手动搜索。') +
-        (found.length ? '按课名和教师选择，歧义先问。执行用 start_course(open_id)，只看目录用 catalog({"open_id":"所选id","include_chapters":true})。' : '')
+        (found.length ? '按课名和教师选择，歧义先问。查作业用 catalog({"kind":"homework","open_id":"所选课程id"})，只列作业。执行章节用 start_course(open_id)，只看目录用 catalog({"open_id":"所选id","include_chapters":true})。' : '')
       return result('listed', message, { items: batch(start), total: found.length,
         all_read: !truncated, has_next_page: !!scope.next,
         ...(scope.folders.length ? { folders: scope.folders.map(({ id, title }) => ({ id, title })) } : {}),
@@ -373,7 +376,10 @@ function* readCourses(args, view, transition) {
     for (const wait of loadDelays) {
       if (wait) yield* waitForNavigation(wait)
       const current = (yield* documents())[0], identity = courseIdentity(current.url)
-      if (identity?.courseId === selected.target.courseId && (!selected.target.clazz || identity.clazz === selected.target.clazz) && !/\/visit\/stucoursemiddle/i.test(current.url)) return result('opened', '已核对进入目标学生课程。查看目录用 catalog({"kind":"chapters"})，无需传课程 id，工具仅展开目录。', { items: [item] })
+      if (identity?.courseId === selected.target.courseId && (!selected.target.clazz || identity.clazz === selected.target.clazz) && !/\/visit\/stucoursemiddle/i.test(current.url)) {
+        transition.courseKey = identity.key
+        return result('opened', '已核对进入目标学生课程。查作业用 list_homework({})，查看目录用 catalog({"kind":"chapters"})，无需传课程 id。', { items: [item] })
+      }
       if (/passport2\.chaoxing\.com/.test(current.url)) return result('login_required', '打开课程后需要重新登录；未声称已进入。')
     }
     return loadTimeout('landing_unconfirmed', '已发出打开请求，但未等到目标课程。')

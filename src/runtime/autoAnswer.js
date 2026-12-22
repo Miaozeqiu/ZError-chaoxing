@@ -1,6 +1,6 @@
 import { call, result } from './host.js'
 import { answerService } from './rules.js'
-import { studentBatch, batchProblem, answerQuestions, transcribeQuestion } from './questions.js'
+import { studentBatch, batchProblem, answerQuestions, transcribeQuestion, publicQuestion } from './questions.js'
 import { publishBatch } from './paper.js'
 import { plan, official } from './answerPlan.js'
 import { session, cachedAnswers, serverAnswers } from './bank.js'
@@ -105,8 +105,11 @@ export function* autoAnswer(args) {
     if (state === 'stale' || state === 'unconfirmed') return result(state, '题目或音频已变化，或实填结果未确认，已停止后续填写。请先核对页面。', { items })
   }
   const notes = questions.map(q => issues.has(q.id) ? '第' + q.number + '题 ' + issues.get(q.id) : '').filter(Boolean)
-  if (questions.some((q, index) => q.visual && items[index]?.status === 'needs_review')) notes.push('有题目需用页面截图核对，未按不确定的文字作答。')
+  const review = questions.filter((q, index) => q.visual_reviewable && items[index]?.status === 'needs_review')
+  if (review.length) notes.push('仅对返回的视觉核对题用 browser_screenshot 读原图，再用 answer_questions 传 question_id、choices 和 reviewed_options（全部选项原文按字母顺序排列，不带字母）。看不清时停止，不重复读题或改用网页点击。')
+  else if (questions.some((q, index) => q.visual && items[index]?.status === 'needs_review')) notes.push('有题目需用页面截图核对，未按不确定的文字作答。')
   return result('answers_reviewed', 'verified 表示填写后回读一致。未暂存或提交。' + notes.join('，'), {
+    ...(review.length ? { questions: review.map(publicQuestion) } : {}),
     assignment_id: paper.assignmentId, title: paper.title, total: Math.max(paper.total, paper.declared), next_offset: batch.next_offset, items,
   })
 }

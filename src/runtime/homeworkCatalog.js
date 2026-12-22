@@ -1,16 +1,16 @@
 import { courseIdentity, parameters } from './courses.js'
-import { child, clean, click, DocumentChanged, documents, one, pause, query, result, stableId, urlParts } from './host.js'
+import { child, clean, click, DocumentChanged, documents, loadDelays, loadTimeout, one, pause, query, result, sameDocument, stableId, urlParts } from './host.js'
 import { catalog } from './rules.js'
 
 const rule = catalog.homework
 const blocked = (status, message) => result(status, message, { noProgress: true })
 const isList = doc => /^\/(?:mooc2|mooc-ans)\/work\/list\/?$/i.test(urlParts(doc.url).path)
-const normalize = text => clean(text).normalize('NFKC').replace(/\s/g, '')
 
 function* readHeader(doc) {
-  const header = yield* query(doc, '.filter input, .filter .operate-list-group, .work-progress-box, .pageDiv .xl-nextPage, .pageDiv .xl-active, .task-list .no-data, .task-list .empty', 24)
+  const header = yield* query(doc, '.filter input, .filter .operate-list-group, .work-progress-box, .pageDiv .xl-nextPage, .pageDiv .xl-active, .task-list .no-data, .task-list .empty, .loading, [aria-busy="true"]', 40, 0, ['aria-busy'])
   const controls = header.nodes.filter(n => n.visible)
   const hasClass = (node, name) => node.attributes.class.split(/\s+/).includes(name)
+  if (header.truncated || controls.some(n => hasClass(n, 'loading') || n.attributes['aria-busy'] === 'true')) return { busy: true }
   const inputs = controls.filter(n => n.tag === 'input' && n.attributes.type !== 'hidden')
   const labels = controls.filter(n => hasClass(n, 'operate-list-group'))
   const index = labels.findIndex(n => clean(n.text) === '全部')
@@ -19,8 +19,9 @@ function* readHeader(doc) {
   const progress = count && +count[1] <= +count[2] ? { completed: +count[1], total: +count[2] } : undefined
   const next = controls.find(n => hasClass(n, 'xl-nextPage') && !hasClass(n, 'xl-disabled') && !n.disabled && n.attributes['aria-disabled'] !== 'true')
   const page = clean(controls.find(n => hasClass(n, 'xl-active'))?.text)
+  const paginated = !!page || controls.some(n => hasClass(n, 'xl-nextPage'))
   const empty = controls.some(n => /^(?:暂无作业|没有作业|暂无数据)$/.test(clean(n.text)))
-  return { filter, filtered: Boolean(inputs.length || labels.length) && !filter?.checked, progress, next, page, empty }
+  return { filter, filtered: Boolean(inputs.length || labels.length) && !filter?.checked, progress, next, page, paginated, empty }
 }
 
 // Join headings and status fields by their actual parent locator, never by parallel array index.
@@ -55,13 +56,22 @@ export function* listHomework({ offset, next_page }) {
   return yield* homeworkCatalog({ offset, next_page })
 }
 
-export function* homeworkCatalog(args) {
+export function* homeworkCatalog(args, courseKey) {
   if (args.next_page && args.offset) return blocked('invalid_offset', '翻页时请从新页首条开始。')
   if (args.read_only && args.next_page) return blocked('read_only', '只读模式不会翻页。')
-  let entered = false, switched = false, previousPage, courseKey
+  if (args.open_id && !/^[\da-f]{1,8}-[\da-f]{1,8}$/.test(args.open_id)) return blocked('invalid_id', '请使用刚读取的学生课程或作业 id，不使用名称或网址。')
+  let entered = false, switched = false, previousPage, zeroCandidate, checkedZero = false
   const offset = args.offset || 0
-  for (let attempt = 0; attempt < 12; attempt++) {
-    if (attempt) yield* pause(250)
+  // The menu, filter and pager each start a new load. Allow quick probes
+  // after a late click without resetting the full backoff or replaying it.
+  const delays = [...loadDelays]
+  const afterClick = attempt => {
+    if (attempt >= 3) delays.splice(attempt + 1, 0, 200, 400, 800)
+  }
+  for (const [attempt, delay] of delays.entries()) {
+    if (delay) yield* pause(delay)
+    const previousZero = zeroCandidate
+    zeroCandidate = undefined
     const all = yield* documents(), course = courseIdentity(all[0].url)
     if (courseKey && course?.key !== courseKey) return blocked('course_changed', '课程已变化，请重新确认课程。')
     courseKey = course?.key
@@ -71,11 +81,12 @@ export function* homeworkCatalog(args) {
     try {
       if (!doc) {
         if (entered || switched || previousPage) continue
-        if (args.read_only || args.next_page || !course?.clazz) return blocked('not_found', '尚未打开作业列表。请在学生课程页调用 list_homework({})。')
+        if (args.read_only || args.next_page || !course?.clazz) return blocked('not_found', '尚未打开作业列表。个人空间请用 catalog({"kind":"homework","open_id":"所选课程id"})，已在学生课程页用 list_homework({})。')
         const entry = yield* one(all[0], rule.entry, true)
         if (!entry || entry.disabled) continue
         yield* click(all[0], entry)
         entered = true
+        afterClick(attempt)
         continue
       }
       const params = parameters(doc.url)
@@ -83,11 +94,14 @@ export function* homeworkCatalog(args) {
         return blocked('course_unconfirmed', '作业页与当前课程或班级不符。')
       }
       const header = yield* readHeader(doc)
+      if (header.busy) continue
       if (header.filtered) {
         if (switched) continue
-        if (args.read_only || args.next_page || !header.filter || header.filter.disabled) return blocked('filtered', '未确认“全部”筛选，不能据此汇总课程作业。')
+        if (args.read_only || args.next_page) return blocked('filtered', '未确认“全部”筛选，不能据此汇总课程作业。')
+        if (!header.filter || header.filter.disabled) continue
         yield* click(doc, header.filter)
         switched = true
+        afterClick(attempt)
         continue
       }
       const found = yield* query(doc, rule.rows, 40, offset)
@@ -96,13 +110,25 @@ export function* homeworkCatalog(args) {
         if (!header.next) return blocked('no_next_page', '未观察到可用的下一页控件。')
         previousPage = { fingerprint, page: header.page }
         yield* click(doc, header.next)
+        afterClick(attempt)
         continue
       }
       if (previousPage && (previousPage.fingerprint === fingerprint || previousPage.page && previousPage.page === header.page)) continue
       const progress = header.progress
-      if (!found.total && !(header.empty || progress?.total === 0 && header.filter?.checked)) continue
-      if (progress && (progress.total < found.total || !found.total && progress.total)) continue
-      if ((entered || switched) && progress && progress.total > found.total && !header.next && !header.page) continue
+      if (!found.total) {
+        if (progress?.total || header.next || previousPage || offset) continue
+        if (!header.empty && (progress?.total !== 0 || !header.filter?.checked)) continue
+        // 0/0 may be a placeholder. Switching to "all" can also leave the
+        // previous filter's empty message visible while new rows are requested.
+        if ((!header.empty || switched || entered) && !sameDocument(previousZero, doc)) {
+          zeroCandidate = doc
+          if (!checkedZero) delays.splice(attempt + 1, 0, 1500)
+          checkedZero = true
+          continue
+        }
+      }
+      if (progress && progress.total < found.total) continue
+      if (progress && progress.total > found.total && !header.paginated && !previousPage) continue
       if (!found.nodes.length && found.total) return blocked('invalid_offset', '偏移量超出本页条目数。')
       if (found.nodes.some(n => !n.visible)) continue
       const items = yield* readItems(doc, found.nodes)
@@ -111,17 +137,17 @@ export function* homeworkCatalog(args) {
       const has_next_page = Boolean(header.next)
       const all_read = !offset && !previousPage && !has_next_page && next_offset === -1 && (progress ? progress.total === items.length : header.empty && !items.length)
       const meta = { items, total: found.total, next_offset, has_next_page, all_read, progress }
-      if (args.open_id || args.title) {
-        const matches = items.filter(item => args.open_id ? item.id === args.open_id : normalize(item.title) === normalize(args.title))
-        if (matches.length !== 1 || !args.open_id && !all_read) return result('ambiguous', '请使用刚读取的唯一作业 id。', meta)
+      if (args.open_id) {
+        const matches = items.filter(item => item.id === args.open_id)
+        if (matches.length !== 1) return result('ambiguous', '请使用刚读取的唯一作业 id。', meta)
         if (args.read_only) return result('homework', '只读核对作业，没有打开。', { items: matches })
         yield* click(doc, found.nodes[items.indexOf(matches[0])])
         return result('opened', '已点击匹配作业，请核对落地页。', { items: matches })
       }
-      return result('listed', (all_read ? '已读全部作业。' : '仅确认本批作业。') + 'deadline 为空表示列表未显示截止时间，无需搜索外层网页。作业与章节测验分别统计，同名不能证明是同一项。', meta)
+      return result('listed', (all_read ? '已读全部作业，查询可直接汇总。' : '仅确认本批作业。') + 'deadline 为空表示列表未显示截止时间，不搜索外层网页。作业与章节测验分别统计，同名不能证明是同一项。', meta)
     } catch (error) {
       if (!(error instanceof DocumentChanged)) throw error
     }
   }
-  return blocked('list_unconfirmed', '作业列表尚未加载完整或未确认翻页，不能推断没有作业。')
+  return loadTimeout('list_unconfirmed', '作业列表尚未加载完整或未确认翻页，不能推断没有作业，不搜索外层网页。')
 }

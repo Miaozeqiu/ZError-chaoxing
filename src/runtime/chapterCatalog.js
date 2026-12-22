@@ -1,6 +1,6 @@
 import { documents, result, click, loadTimeout, clean } from './host.js'
 import { courseIdentity } from './courses.js'
-import { directoryState, waitForChapter } from './chapterState.js'
+import { directoryItem, directoryState, waitForChapter } from './chapterState.js'
 import { openDirectory } from './study.js'
 export function* chapterCatalog(args) {
   const all = yield* documents(), course = courseIdentity(all[0].url)
@@ -12,7 +12,7 @@ export function* chapterCatalog(args) {
   if (directory.error || !directory.chapters.length) return result(directory.error || 'directory_unavailable', args.read_only && directory.error === 'directory_unavailable'
     ? '目录尚未展开。查看目录用 catalog({"kind":"chapters"})，工具只展开目录，不进入小节。'
     : '尚未确认学生章节目录。', { noProgress: true })
-  const items = directory.chapters.map(row => ({ id: row.key, title: [row.number,row.title].filter(Boolean).join(' '), kind: 'chapters', status: directory.noTasks ? 'no_tasks' : directory.inconsistent ? 'unknown' : row.complete ? 'complete' : row.pending ? 'pending' : 'unknown', url: '' }))
+  const items = directory.chapters.map(row => directoryItem(row, directory))
   if (args.open_id || args.title) {
     const key = value => clean(value).normalize('NFKC').replace(/\s/g,'')
     const matches = directory.chapters.filter(row => args.open_id ? row.key === args.open_id : key(row.title) === key(args.title) || key(row.number) === key(args.title))

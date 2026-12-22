@@ -289,6 +289,11 @@ test('a rated directory, a task-free directory and contradictory totals are dist
       const result = await execute('study', {}, io)
       assert.equal(result.status, status)
       assert.equal(result.complete, status === 'course_complete')
+      if (result.complete) {
+        assert.equal(result.total, 1)
+        assert.deepEqual(result.items, list.items)
+        assert.equal(result.chapter, undefined)
+      }
       assert(!io.events.some(e => e.op === 'document.click'))
     } finally { io.close() }
   }

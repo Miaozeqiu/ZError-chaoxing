@@ -14,11 +14,12 @@ license: MIT
 - `pageLoadTimedOut=true` 或 `student_unconfirmed` 时保留原页，报告阻塞，不重新导航、点击或反复读空页。用户继续时优先核对原检查点。
 - 登录入口为 `https://i.chaoxing.com/`，未登录时会跳到登录页。进入站内后直接调用 `browser_site_chaoxing__login`，无需另行安装或读取附录。账号密码只在聊天中的安全表单填写，等待用户点击「继续」。模型不会读取密码。`loggedIn=true` 即可确认。`pending` 时用 `browser_get_page` 只读核对当前标签的账号和课程菜单或退出入口，证据充分即可结束登录任务，不再填写或提交。
 - 返回 `captcha` 时识别附带的验证码原图，携带同一个 `captcha_id` 和 `captcha_code` 再调用。密码错误与验证码失效分开处理，不能重复提交错误密码。验证码变化或文档更换后重新获取。
-- 课程内查作业只用 `browser_site_chaoxing__list_homework({})`，自动打开“作业”并读取“全部”。按 progress 报告进度，deadline 为空表示列表未显示，不搜外层快照。next_offset 非负时按 offset 读完本页，has_next_page 为真再传 next_page=true 翻页。all_read 为真即可汇总。不要因同名把作业和章节测验视为同一项。
+- 查作业时，从学生课表直接用 `catalog({"kind":"homework","open_id":"所选课程id"})` 进课并列作业。已在课内用 `list_homework({})`。按 progress 报告进度，deadline 为空表示列表未显示。按 next_offset 续读本页，has_next_page 为真再翻页。all_read 为真即汇总，noProgress 为真即说明阻塞。两种情况都不搜索外层网页。作业和章节测验分别统计。
 - 已在课程内只看目录用 `catalog({"kind":"chapters"})`，无需传课程 ID 或手动点页签。read_only=true 仅检查已展开的页面。按 offset 继续，仅进入具体小节时传该小节的 open_id。
 - `directory_empty` 表示还没有发布章节，`no_tasks` 表示有内容但没有可确认的任务点。均不能报告全课完成。目录与后来打开的真实小节不一致时，以当前小节明确显示的待办为准，保留已有作答。
 - 用户明确要求用邀请码加入课程时，在个人空间找“输入邀请码”，核对课程全名与教师后再加入。“添加课程”可能进入学校选课库。遇到不安全连接提示不要继续访问明文页面。加入后用学生课表核对结果，不重复加入。
-- `visual=true` 且 `supported=false` 时，用原题截图核对文字。不能辨清或无法绑定原题时请用户核对，不能按乱码或占位文字推断答案。
+- `visual=true` 且 `supported=false` 时，直接截图核对。仅当 `visual_reviewable=true` 且已看清全部选项，才用 `answer_questions` 传题目 id、choices 和 reviewed_options（按 A、B… 顺序列出全部选项原文，不带字母）。不清楚时停下，不用通用控件试点。
+- 用户明确允许提交当前章节选择题时，逐题核实实填和题数，用 `submit_quiz`，传 confirm=true、phase=request、按题序的 reviewed（question_id、choices，截图核对题还需 reviewed_options）。仅返回 confirmation_required 时以相同记录传 phase=confirm。再用 chapter_state 查任务标记，不重交。独立作业、考试、听力不走此流程。
 - 用户要求答题或试填时直接用 `auto_answer({})`，听力组合题会在工具内转写、整批推理、分组填写并回读。所有条目 verified 且 next_offset=-1 即可报告实填结果，不另行读题、重复核对或暂存。已有答案、题目或音频不明确的条目如实报告，勿重试覆盖。
 - 只读听力材料或人工复核听力组合题时用 `read_questions({"transcribe":true})`，按 next_offset 读完。S1、S2 只标记同一段录音内的声音，S? 表示不确定。按题号、原话、称呼和选项核实，不能从声音编号猜性别。偏男声、偏女声是多段声音的估计，需与对话内容交叉核对。返回 listening_id 时，传 question_id、listening_id 和每组一个的 choices（例如 ["1B","2A"]）给 answer_questions。缺失材料、无法区分角色或已有作答冲突时保留待核对。
 - 仅当用户明确允许提交当前听力测验、所有材料与实填选项均复核无误且没有提交记录时，按题序传全部 question_id、listening_id 和 choices 给 `submit_listening`，先用 phase=request。若出现同一份试卷的单纯确认框，再用 phase=confirm，遵守应用审批。按章节计数与测验标记确认，结果不明时不重交。
